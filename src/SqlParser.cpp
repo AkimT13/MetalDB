@@ -1,4 +1,5 @@
 #include "SqlParser.hpp"
+#include "SqlExpr.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -40,6 +41,7 @@ std::string SelectItem::header() const {
         case Kind::Min: return "min(" + column.text + ")";
         case Kind::Max: return "max(" + column.text + ")";
         case Kind::Avg: return "avg(" + column.text + ")";
+        case Kind::Expr: return exprToString(*expr);
     }
     return "";
 }
@@ -66,8 +68,15 @@ public:
                 tokens.push_back(readIdentifier());
                 continue;
             }
+            // '-' starts a negative number only where no operand precedes it
+            // (`c0 = -1`), so `c0 -1` lexes as c0 minus 1.
+            const bool afterOperand =
+                !tokens.empty() && (tokens.back().kind == TokenKind::Identifier ||
+                                    tokens.back().kind == TokenKind::QuotedIdent ||
+                                    tokens.back().kind == TokenKind::Number || tokens.back().kind == TokenKind::String ||
+                                    tokens.back().kind == TokenKind::Param || tokens.back().kind == TokenKind::RParen);
             if (std::isdigit(static_cast<unsigned char>(ch)) ||
-                ((ch == '-' || ch == '.') && pos_ + 1 < input_.size() &&
+                (((ch == '-' && !afterOperand) || ch == '.') && pos_ + 1 < input_.size() &&
                  std::isdigit(static_cast<unsigned char>(input_[pos_ + 1])))) {
                 tokens.push_back(readNumber());
                 continue;
@@ -97,6 +106,15 @@ public:
                 case ';': tokens.push_back({TokenKind::Semicolon, ";"}); break;
                 case '.': tokens.push_back({TokenKind::Dot, "."}); break;
                 case '=': tokens.push_back({TokenKind::Eq, "="}); break;
+                case '+': tokens.push_back({TokenKind::Plus, "+"}); break;
+                case '-': tokens.push_back({TokenKind::Minus, "-"}); break;
+                case '/': tokens.push_back({TokenKind::Slash, "/"}); break;
+                case '%': tokens.push_back({TokenKind::Percent, "%"}); break;
+                case '|':
+                    if (next != '|') throw std::invalid_argument("unexpected character: |");
+                    ++pos_;
+                    tokens.push_back({TokenKind::Concat, "||"});
+                    break;
                 case '!':
                     if (next != '=') throw std::invalid_argument("unexpected character: !");
                     ++pos_;
@@ -295,9 +313,21 @@ private:
 
         if (matchKeyword("GROUP")) {
             expectKeyword("BY");
+            allowNames_ = true;
             do {
-                query.groupBy.push_back(parseColumn(expect(TokenKind::Identifier, "group-by column")));
+                ExprPtr key;
+                if (atPosition()) {
+                    key = std::make_shared<Expr>();
+                    key->literal = tokens_[pos_++];
+                } else {
+                    key = parseFoldedExpr();
+                    if (exprHasAggregate(*key)) throw std::invalid_argument("aggregate functions are not allowed in GROUP BY");
+                }
+                query.groupItems.push_back(key);
             } while (match(TokenKind::Comma));
+            allowNames_ = false;
+            if (std::all_of(query.groupItems.begin(), query.groupItems.end(), isColumn))
+                for (const auto& k : query.groupItems) query.groupBy.push_back(k->column);
         }
 
         if (matchKeyword("ORDER")) {
@@ -321,7 +351,7 @@ private:
     bool atClauseKeyword() const {
         static const char* const kWords[] = {"WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "JOIN", "INNER",
                                              "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "ON", "USING", "SET",
-                                             "VALUES", "TO", "FROM", "WITH"};
+                                             "VALUES", "TO", "FROM", "WITH", "HAVING"};
         for (const char* w : kWords)
             if (isKeyword(w)) return true;
         return false;
@@ -377,7 +407,7 @@ private:
 
     // Single-table statements accept "alias.cN"; check the alias and drop it, so
     // the executor (and output headers) only ever see "cN".
-    static void stripQualifiers(ParsedQuery& query) {
+    static void stripQualifiers(ParsedQuery& query, std::vector<Assignment>* assignments = nullptr) {
         const std::string& alias = query.alias.empty() ? query.tableName : query.alias;
         auto fix = [&](ColumnRef& ref) {
             if (ref.qualifier.empty()) return;
@@ -386,19 +416,31 @@ private:
             ref.qualifier.clear();
             ref.text = "c" + std::to_string(ref.index);
         };
+        auto fixExpr = [&](const ExprPtr& e) {
+            if (e) forEachExprColumn(*e, fix);
+        };
         std::function<void(WhereExpr&)> walk = [&](WhereExpr& e) {
             fix(e.column);
             if (e.kind == WhereExpr::Kind::ColumnCompare) fix(e.rhs);
+            fixExpr(e.lhsExpr);
+            fixExpr(e.rhsExpr);
             for (auto& c : e.children) walk(*c);
         };
-        for (auto& item : query.selectItems) fix(item.column);
+        for (auto& item : query.selectItems) {
+            fix(item.column);
+            fixExpr(item.expr);
+        }
         if (query.where) walk(*query.where);
         for (auto& key : query.groupBy) fix(key);
+        for (auto& key : query.groupItems) fixExpr(key);
         for (auto& key : query.orderBy) {
             if (key.position != 0) continue;
             fix(key.item.column);
+            fixExpr(key.item.expr);
             key.header = key.item.header();
         }
+        if (assignments)
+            for (auto& a : *assignments) fixExpr(a.expr);
     }
 
     void skipTransactionOptions() {
@@ -445,7 +487,10 @@ private:
             expect(TokenKind::LParen, "(");
             std::vector<Token> row;
             do {
-                row.push_back(expectLiteral("in VALUES"));
+                const ExprPtr v = parseFoldedExpr();
+                if (!isLiteral(v))
+                    throw std::invalid_argument("VALUES must be constants (columns and aggregates are not allowed)");
+                row.push_back(v->literal);
             } while (match(TokenKind::Comma));
             expect(TokenKind::RParen, ")");
             stmt.insertRows.push_back(std::move(row));
@@ -468,14 +513,16 @@ private:
             Assignment a;
             a.column = parseColumnRef(expect(TokenKind::Identifier, "column to SET"));
             expect(TokenKind::Eq, "=");
-            a.literal = expectLiteral("in SET");
+            a.expr = parseFoldedExpr();
+            if (exprHasAggregate(*a.expr)) throw std::invalid_argument("aggregate functions are not allowed in UPDATE");
+            if (isLiteral(a.expr)) a.literal = a.expr->literal;
             for (const auto& prev : stmt.assignments)
                 if (prev.column.index == a.column.index)
                     throw std::invalid_argument("column " + a.column.text + " assigned twice");
             stmt.assignments.push_back(std::move(a));
         } while (match(TokenKind::Comma));
         if (matchKeyword("WHERE")) stmt.query.where = parseOr();
-        stripQualifiers(stmt.query);
+        stripQualifiers(stmt.query, &stmt.assignments);
     }
 
     // COPY '<table>' FROM '<file>' [WITH HEADER]
@@ -538,60 +585,99 @@ private:
     }
 
     std::shared_ptr<WhereExpr> parsePrimary() {
-        if (match(TokenKind::LParen)) {
+        if (peek().kind == TokenKind::LParen) {
+            // "(c0 + 1) * 2 > 5" or "(c0 = 1 OR c1 = 2)": try the predicate first.
+            const size_t save = pos_;
+            try {
+                return parsePredicate();
+            } catch (const std::invalid_argument&) {
+                pos_ = save;
+            }
+            ++pos_;
             auto inner = parseOr();
             expect(TokenKind::RParen, ")");
             return inner;
         }
+        return parsePredicate();
+    }
 
-        auto leaf = std::make_shared<WhereExpr>();
-        leaf->column = parseColumn(expect(TokenKind::Identifier, "predicate column"));
+    //   expr IS [NOT] NULL | expr [NOT] BETWEEN expr AND expr
+    //   expr [NOT] IN (expr, ...) | expr <op> expr
+    std::shared_ptr<WhereExpr> parsePredicate() {
+        ExprPtr lhs = parseFoldedExpr();
+        checkNoAggregate(lhs);
 
         if (matchKeyword("IS")) {
-            leaf->kind = WhereExpr::Kind::IsNull;
+            auto leaf = std::make_shared<WhereExpr>();
             leaf->negated = matchKeyword("NOT");
             expectKeyword("NULL");
+            if (isColumn(lhs)) {
+                leaf->kind = WhereExpr::Kind::IsNull;
+                leaf->column = lhs->column;
+            } else {
+                leaf->kind = WhereExpr::Kind::ExprIsNull;
+                leaf->lhsExpr = lhs;
+            }
             return leaf;
         }
 
         const bool negated = matchKeyword("NOT");
         if (matchKeyword("BETWEEN")) {
-            leaf->kind = WhereExpr::Kind::Between;
-            leaf->literals.push_back(expectLiteral("as BETWEEN lower bound"));
+            ExprPtr lo = parseFoldedExpr();
             expectKeyword("AND");
-            leaf->literals.push_back(expectLiteral("as BETWEEN upper bound"));
-            return negated ? negate(leaf) : leaf;
+            ExprPtr hi = parseFoldedExpr();
+            checkNoAggregate(lo);
+            checkNoAggregate(hi);
+            std::shared_ptr<WhereExpr> node;
+            if (isColumn(lhs) && isLiteral(lo) && isLiteral(hi)) {
+                node = std::make_shared<WhereExpr>();
+                node->kind = WhereExpr::Kind::Between;
+                node->column = lhs->column;
+                node->literals = {lo->literal, hi->literal};
+            } else {
+                node = combine(WhereExpr::Kind::And,
+                               {makeCompare(lhs, WhereExpr::Op::Ge, lo), makeCompare(lhs, WhereExpr::Op::Le, hi)});
+            }
+            return negated ? negate(node) : node;
         }
         if (matchKeyword("IN")) {
-            leaf->kind = WhereExpr::Kind::In;
             expect(TokenKind::LParen, "(");
+            std::vector<ExprPtr> items;
             do {
-                leaf->literals.push_back(expectLiteral("in IN list"));
+                items.push_back(parseFoldedExpr());
+                checkNoAggregate(items.back());
             } while (match(TokenKind::Comma));
             expect(TokenKind::RParen, ")");
-            return negated ? negate(leaf) : leaf;
+            std::shared_ptr<WhereExpr> node;
+            if (isColumn(lhs) && std::all_of(items.begin(), items.end(), isLiteral)) {
+                node = std::make_shared<WhereExpr>();
+                node->kind = WhereExpr::Kind::In;
+                node->column = lhs->column;
+                for (const auto& it : items) node->literals.push_back(it->literal);
+            } else {  // x IN (a, b) is x = a OR x = b, NULLs included
+                std::vector<std::shared_ptr<WhereExpr>> parts;
+                for (const auto& it : items) parts.push_back(makeCompare(lhs, WhereExpr::Op::Eq, it));
+                node = combine(WhereExpr::Kind::Or, std::move(parts));
+            }
+            return negated ? negate(node) : node;
         }
         if (negated) throw std::invalid_argument("expected BETWEEN or IN after NOT");
 
-        leaf->kind = WhereExpr::Kind::Compare;
+        WhereExpr::Op op;
         switch (peek().kind) {
-            case TokenKind::Eq: leaf->op = WhereExpr::Op::Eq; break;
-            case TokenKind::Ne: leaf->op = WhereExpr::Op::Ne; break;
-            case TokenKind::Lt: leaf->op = WhereExpr::Op::Lt; break;
-            case TokenKind::Le: leaf->op = WhereExpr::Op::Le; break;
-            case TokenKind::Gt: leaf->op = WhereExpr::Op::Gt; break;
-            case TokenKind::Ge: leaf->op = WhereExpr::Op::Ge; break;
+            case TokenKind::Eq: op = WhereExpr::Op::Eq; break;
+            case TokenKind::Ne: op = WhereExpr::Op::Ne; break;
+            case TokenKind::Lt: op = WhereExpr::Op::Lt; break;
+            case TokenKind::Le: op = WhereExpr::Op::Le; break;
+            case TokenKind::Gt: op = WhereExpr::Op::Gt; break;
+            case TokenKind::Ge: op = WhereExpr::Op::Ge; break;
             default:
                 throw std::invalid_argument("expected comparison operator, BETWEEN, or IN");
         }
         ++pos_;
-        if (peek().kind == TokenKind::Identifier && !isKeyword("NULL")) {  // column <op> column
-            leaf->kind = WhereExpr::Kind::ColumnCompare;
-            leaf->rhs = parseColumn(tokens_[pos_++]);
-            return leaf;
-        }
-        leaf->literals.push_back(expectLiteral("after comparison operator"));
-        return leaf;
+        ExprPtr rhs = parseFoldedExpr();
+        checkNoAggregate(rhs);
+        return makeCompare(lhs, op, rhs);
     }
 
     static std::shared_ptr<WhereExpr> negate(std::shared_ptr<WhereExpr> inner) {
@@ -600,6 +686,228 @@ private:
         node->children.push_back(std::move(inner));
         return node;
     }
+
+
+    // ── expressions ──────────────────────────────────────────────────────────
+    //   expr     := additive ('||' additive)*
+    //   additive := term (('+' | '-') term)*
+    //   term     := unary (('*' | '/' | '%') unary)*
+    //   unary    := ('-' | '+') unary | primary
+    //   primary  := literal | NULL | '(' expr ')' | column | function '(' args ')'
+    static ExprPtr binary(Expr::Op op, ExprPtr l, ExprPtr r) {
+        auto e = std::make_shared<Expr>();
+        e->kind = Expr::Kind::Binary;
+        e->op = op;
+        e->args = {std::move(l), std::move(r)};
+        return e;
+    }
+
+    ExprPtr parseExpr() {
+        auto lhs = parseAdditive();
+        while (match(TokenKind::Concat)) lhs = binary(Expr::Op::Concat, lhs, parseAdditive());
+        return lhs;
+    }
+
+    ExprPtr parseAdditive() {
+        auto lhs = parseTerm();
+        while (true) {
+            if (match(TokenKind::Plus)) lhs = binary(Expr::Op::Add, lhs, parseTerm());
+            else if (match(TokenKind::Minus)) lhs = binary(Expr::Op::Sub, lhs, parseTerm());
+            else return lhs;
+        }
+    }
+
+    ExprPtr parseTerm() {
+        auto lhs = parseUnary();
+        while (true) {
+            if (match(TokenKind::Star)) lhs = binary(Expr::Op::Mul, lhs, parseUnary());
+            else if (match(TokenKind::Slash)) lhs = binary(Expr::Op::Div, lhs, parseUnary());
+            else if (match(TokenKind::Percent)) lhs = binary(Expr::Op::Mod, lhs, parseUnary());
+            else return lhs;
+        }
+    }
+
+    ExprPtr parseUnary() {
+        if (match(TokenKind::Minus)) {
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::Negate;
+            e->args.push_back(parseUnary());
+            return e;
+        }
+        if (match(TokenKind::Plus)) return parseUnary();
+        return parseExprPrimary();
+    }
+
+    static bool isColumnName(const std::string& text) {
+        return text.size() >= 2 && (text[0] == 'c' || text[0] == 'C') &&
+               std::all_of(text.begin() + 1, text.end(), [](char ch) { return std::isdigit(static_cast<unsigned char>(ch)); });
+    }
+
+    ExprPtr parseExprPrimary() {
+        auto e = std::make_shared<Expr>();
+        if (match(TokenKind::LParen)) {
+            e = parseExpr();
+            expect(TokenKind::RParen, ")");
+            return e;
+        }
+        if (matchKeyword("NULL")) {
+            e->literal = {TokenKind::Null, "NULL"};
+            return e;
+        }
+        const TokenKind k = peek().kind;
+        if (k == TokenKind::Number || k == TokenKind::String || k == TokenKind::Untyped || k == TokenKind::Null) {
+            e->literal = tokens_[pos_++];
+            return e;
+        }
+        if (k != TokenKind::Identifier) {
+            const std::string got = k == TokenKind::End ? "end of input" : "'" + peek().text + "'";
+            throw std::invalid_argument("expected an expression, got " + got);
+        }
+        const Token tok = tokens_[pos_++];
+        if (peek().kind == TokenKind::LParen) return parseCall(tok);
+        if (peek().kind == TokenKind::Dot || isColumnName(tok.text) || !allowNames_) {
+            e->kind = Expr::Kind::Column;
+            e->column = parseColumn(tok);
+            return e;
+        }
+        e->kind = Expr::Kind::Name;  // an output alias (GROUP BY / ORDER BY)
+        e->name = tok.text;
+        return e;
+    }
+
+    ExprPtr parseCall(const Token& nameTok) {
+        expect(TokenKind::LParen, "(");
+        std::string name = nameTok.text;
+        for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        auto e = std::make_shared<Expr>();
+        e->name = name;
+        if (name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg") {
+            e->kind = Expr::Kind::Aggregate;
+            if (name == "count" && match(TokenKind::Star)) {
+                e->star = true;
+            } else {
+                auto arg = parseExpr();
+                if (exprHasAggregate(*arg)) throw std::invalid_argument("aggregate function calls cannot be nested");
+                e->args.push_back(std::move(arg));
+            }
+            expect(TokenKind::RParen, ")");
+            return e;
+        }
+        static const char* const kFuncs[] = {"coalesce", "nullif", "abs", "round", "length", "upper", "lower"};
+        if (std::none_of(std::begin(kFuncs), std::end(kFuncs), [&](const char* f) { return name == f; }))
+            throw std::invalid_argument("unknown function: " + nameTok.text);
+        e->kind = Expr::Kind::Func;
+        if (!match(TokenKind::RParen)) {
+            do {
+                e->args.push_back(parseExpr());
+            } while (match(TokenKind::Comma));
+            expect(TokenKind::RParen, ")");
+        }
+        return e;
+    }
+
+    // Replaces constant subexpressions (no columns, names, or aggregates) by their value.
+    static void fold(ExprPtr& e) {
+        for (auto& a : e->args) fold(a);
+        if (e->kind == Expr::Kind::Literal || e->kind == Expr::Kind::Column || e->kind == Expr::Kind::Name ||
+            exprHasColumns(*e) || exprHasAggregate(*e))
+            return;
+        inferExprType(*e, {});
+        auto lit = std::make_shared<Expr>();
+        lit->literal = valueToLiteral(evalExpr(*e, {}));
+        e = lit;
+    }
+
+    ExprPtr parseFoldedExpr() {
+        auto e = parseExpr();
+        fold(e);
+        return e;
+    }
+
+    static bool isLiteral(const ExprPtr& e) { return e->kind == Expr::Kind::Literal; }
+    static bool isColumn(const ExprPtr& e) { return e->kind == Expr::Kind::Column; }
+
+    void checkNoAggregate(const ExprPtr& e) const {
+        if (!allowAggregates_ && exprHasAggregate(*e))
+            throw std::invalid_argument("aggregate functions are not allowed in WHERE");
+    }
+
+    // lhs <op> rhs as the cheapest leaf: column vs literal, column vs column, or a
+    // general expression comparison.
+    static std::shared_ptr<WhereExpr> makeCompare(ExprPtr lhs, WhereExpr::Op op, ExprPtr rhs) {
+        auto leaf = std::make_shared<WhereExpr>();
+        leaf->op = op;
+        if (isLiteral(lhs) && isColumn(rhs)) {
+            std::swap(lhs, rhs);
+            switch (op) {
+                case WhereExpr::Op::Lt: leaf->op = WhereExpr::Op::Gt; break;
+                case WhereExpr::Op::Le: leaf->op = WhereExpr::Op::Ge; break;
+                case WhereExpr::Op::Gt: leaf->op = WhereExpr::Op::Lt; break;
+                case WhereExpr::Op::Ge: leaf->op = WhereExpr::Op::Le; break;
+                default: break;
+            }
+        }
+        if (isColumn(lhs) && isLiteral(rhs)) {
+            leaf->kind = WhereExpr::Kind::Compare;
+            leaf->column = lhs->column;
+            leaf->literals.push_back(rhs->literal);
+        } else if (isColumn(lhs) && isColumn(rhs)) {
+            leaf->kind = WhereExpr::Kind::ColumnCompare;
+            leaf->column = lhs->column;
+            leaf->rhs = rhs->column;
+        } else {
+            leaf->kind = WhereExpr::Kind::ExprCompare;
+            leaf->lhsExpr = std::move(lhs);
+            leaf->rhsExpr = std::move(rhs);
+        }
+        return leaf;
+    }
+
+    static std::shared_ptr<WhereExpr> combine(WhereExpr::Kind kind, std::vector<std::shared_ptr<WhereExpr>> parts) {
+        if (parts.size() == 1) return parts.front();
+        auto node = std::make_shared<WhereExpr>();
+        node->kind = kind;
+        node->children = std::move(parts);
+        return node;
+    }
+
+    // SelectItem for an expression: the classic kinds when it is a plain column /
+    // aggregate of a column, Kind::Expr otherwise.
+    static SelectItem itemFromExpr(const ExprPtr& e) {
+        SelectItem item;
+        if (e->kind == Expr::Kind::Column) {
+            item.kind = SelectItem::Kind::Column;
+            item.column = e->column;
+            return item;
+        }
+        if (e->kind == Expr::Kind::Aggregate && (e->star || isColumn(e->args[0]))) {
+            if (e->star) {
+                item.kind = SelectItem::Kind::CountStar;
+                return item;
+            }
+            item.column = e->args[0]->column;
+            item.kind = e->name == "count" ? SelectItem::Kind::Count
+                        : e->name == "sum" ? SelectItem::Kind::Sum
+                        : e->name == "min" ? SelectItem::Kind::Min
+                        : e->name == "max" ? SelectItem::Kind::Max
+                                           : SelectItem::Kind::Avg;
+            return item;
+        }
+        item.kind = SelectItem::Kind::Expr;
+        item.expr = e;
+        return item;
+    }
+
+    // A bare integer (an output position) rather than the start of an expression.
+    bool atPosition() const {
+        if (peek().kind != TokenKind::Number && peek().kind != TokenKind::Untyped) return false;
+        const TokenKind next = tokens_[pos_ + 1].kind;
+        return next != TokenKind::Plus && next != TokenKind::Minus && next != TokenKind::Star &&
+               next != TokenKind::Slash && next != TokenKind::Percent && next != TokenKind::Concat;
+    }
+
+    bool allowNames_ = false;       // identifiers other than cN parse as alias names
+    bool allowAggregates_ = false;  // aggregates allowed in predicates (HAVING)
 
     // ── helpers ──────────────────────────────────────────────────────────────
 
@@ -611,57 +919,43 @@ private:
         return items;
     }
 
-    SelectItem parseSelectItem() {
+    // *, alias.*, or an expression with an optional [AS] alias.
+    SelectItem parseSelectItem(bool allowAlias = true) {
         if (match(TokenKind::Star)) {
             SelectItem item;
             item.kind = SelectItem::Kind::Star;
             return item;
         }
-
-        const Token token = expect(TokenKind::Identifier, "select item");
-        if (peek().kind == TokenKind::Dot && tokens_[pos_ + 1].kind == TokenKind::Star) {  // alias.*
-            pos_ += 2;
+        if (peek().kind == TokenKind::Identifier && tokens_[pos_ + 1].kind == TokenKind::Dot &&
+            tokens_[pos_ + 2].kind == TokenKind::Star) {  // alias.*
             SelectItem item;
             item.kind = SelectItem::Kind::Star;
-            item.column.qualifier = token.text;
+            item.column.qualifier = tokens_[pos_].text;
+            pos_ += 3;
             return item;
         }
-        if (peek().kind == TokenKind::LParen) {
-            if (equalsIgnoreCase(token.text, "COUNT")) return parseAggregate(SelectItem::Kind::Count, true);
-            if (equalsIgnoreCase(token.text, "SUM")) return parseAggregate(SelectItem::Kind::Sum, false);
-            if (equalsIgnoreCase(token.text, "MIN")) return parseAggregate(SelectItem::Kind::Min, false);
-            if (equalsIgnoreCase(token.text, "MAX")) return parseAggregate(SelectItem::Kind::Max, false);
-            if (equalsIgnoreCase(token.text, "AVG")) return parseAggregate(SelectItem::Kind::Avg, false);
-            throw std::invalid_argument("unknown function: " + token.text);
+        SelectItem item = itemFromExpr(parseFoldedExpr());
+        if (!allowAlias) return item;
+        if (matchKeyword("AS")) {
+            if (peek().kind != TokenKind::Identifier && peek().kind != TokenKind::QuotedIdent)
+                throw std::invalid_argument("expected alias after AS");
+            item.alias = tokens_[pos_++].text;
+        } else if ((peek().kind == TokenKind::Identifier && !atClauseKeyword()) ||
+                   peek().kind == TokenKind::QuotedIdent) {
+            item.alias = tokens_[pos_++].text;
         }
-
-        SelectItem item;
-        item.kind = SelectItem::Kind::Column;
-        item.column = parseColumn(token);
-        return item;
-    }
-
-    SelectItem parseAggregate(SelectItem::Kind kind, bool allowStar) {
-        expect(TokenKind::LParen, "(");
-        SelectItem item;
-        item.kind = kind;
-        if (allowStar && match(TokenKind::Star)) {
-            expect(TokenKind::RParen, ")");
-            item.kind = SelectItem::Kind::CountStar;
-            return item;
-        }
-        item.column = parseColumn(expect(TokenKind::Identifier, "aggregate column"));
-        expect(TokenKind::RParen, ")");
         return item;
     }
 
     OrderKey parseOrderKey() {
         OrderKey key;
-        if (peek().kind == TokenKind::Number || peek().kind == TokenKind::Untyped) {
+        if (atPosition()) {
             key.position = parseCount(tokens_[pos_++]);
             if (key.position == 0) throw std::invalid_argument("ORDER BY position must be >= 1");
         } else {
-            key.item = parseSelectItem();
+            allowNames_ = true;
+            key.item = parseSelectItem(/*allowAlias=*/false);
+            allowNames_ = false;
             if (key.item.kind == SelectItem::Kind::Star)
                 throw std::invalid_argument("ORDER BY * is not supported");
             key.header = key.item.header();

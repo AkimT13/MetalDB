@@ -144,6 +144,11 @@ Supported query shape:
   - column-to-column comparisons `cA <op> cB` (both numeric, or both STRING; integers
     compare exactly across UINT32 / INT64), evaluated as a CPU scan
   - `cN IS NULL`, `cN IS NOT NULL`
+  - expressions on either side of any comparison, `BETWEEN`, `IN`, or `IS [NOT] NULL`
+    (`c0 + c1 > 10`, `upper(c2) = 'BOB'`, `c0 BETWEEN c1 AND c1 + 5`); see Expressions.
+    A leaf that compares a plain column with a constant keeps the scan paths above
+    (constant expressions are folded first, so `c0 > 10 * 2` is a range scan); a leaf
+    with a computed side is a CPU scan that reads only the columns it uses
   - SQL three-valued logic: a comparison involving NULL (a NULL cell, or the `NULL`
     literal) is UNKNOWN, `WHERE` keeps only TRUE rows, and `NOT` of UNKNOWN stays
     UNKNOWN, so `c1 != 5` and `NOT (c1 = 5)` both skip rows where `c1` is NULL, and
@@ -198,6 +203,20 @@ Joins:
 - not supported: `CROSS` / `NATURAL` joins, `USING`, comma-separated `FROM` lists, and
   non-equality `ON` conditions (put those in `WHERE`)
 
+Expressions:
+- operators `+ - * / %` and unary `-` on numbers, `||` concatenation (numbers are
+  formatted as they print), parentheses; precedence `* / %`, then `+ -`, then `||`
+- functions: `COALESCE(a, b, ...)`, `NULLIF(a, b)`, `ABS(x)`, `ROUND(x [, places])`
+  (ties round away from zero; negative places round to tens, hundreds, ...),
+  `LENGTH(s)` (characters), `UPPER(s)`, `LOWER(s)` (ASCII)
+- integer arithmetic is 64-bit: UINT32 / INT64 operands produce INT64, overflow fails
+  with `bigint out of range`, and `/` truncates toward zero (`7 / 2` is 3, `-7 % 3` is -1);
+  any FLOAT / DOUBLE operand makes the result DOUBLE (`7 / 2.0` is 3.5); division or
+  modulo by zero fails (SQLSTATE `22012`). NULL in any operand gives NULL (except
+  `COALESCE` / `NULLIF`). Mixing text and numbers in arithmetic is an error (SQLSTATE `42804`).
+- constant subexpressions are evaluated once at parse time
+- `$n` parameters next to a column take that column's kind (number or text)
+
 Write / catalog statements:
 - `CREATE TABLE '/tmp/demo' (UINT32, STRING)` or `(c0 UINT32, c1 STRING)`;
   types are `UINT32`, `INT64`, `FLOAT`, `DOUBLE`, `STRING`. Columns accept NULL unless
@@ -207,11 +226,14 @@ Write / catalog statements:
   type byte; older files read as nullable), shown by `DESCRIBE` (`UINT32 NOT NULL`), and
   reported to PostgreSQL clients through `attnotnull` / `is_nullable`.
 - `INSERT INTO '/tmp/demo' VALUES (1, 'a'), (2, NULL)` — literals are coerced to each
-  column's type and the whole statement is validated before any row is written; `NULL`
+  column's type and the whole statement is validated before any row is written; values
+  may be constant expressions (`(1 + 2, 'a' || 'b')`); `NULL`
   is accepted for any column (also in `UPDATE ... SET cN = NULL`). A NULL cell takes no
   storage: the row index records a reserved slot ID instead of a value.
 - `DELETE FROM '/tmp/demo' [WHERE ...]` — same `WHERE` grammar as `SELECT`
-- `UPDATE '/tmp/demo' SET c1 = 5, c2 = 'x' [WHERE ...]` — copy-on-write: matching
+- `UPDATE '/tmp/demo' SET c1 = c1 + 1, c2 = c2 || '!' [WHERE ...]` — assignments are
+  expressions over the row's current values (converted to the column type: numbers are
+  rounded to integers for integer columns and range-checked). Copy-on-write: matching
   rows are deleted and re-inserted with new values in one WAL transaction, so
   updated rows get new row IDs (and move to the end of unordered scans)
 - every write statement is atomic: all rows are validated first, then logged as a

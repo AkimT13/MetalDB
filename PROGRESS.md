@@ -722,6 +722,24 @@ a filter); disabling the pushdown rule makes it fail; psycopg 3 LEFT JOIN.
 
 ---
 
+### Expressions, HAVING (in progress)
+
+**Expression engine (done).** `sql::Expr` (SqlExpr.cpp): `+ - * / %`, unary minus, `||`,
+`COALESCE`, `NULLIF`, `ABS`, `ROUND`, `LENGTH`, `UPPER`, `LOWER`, with type inference and
+PostgreSQL semantics (64-bit checked integer arithmetic, truncating division, DOUBLE when
+any operand is floating, division by zero is an error, NULL propagation). The lexer now
+tells subtraction from a negative literal by the preceding token. WHERE leaves accept
+expressions on either side: plain column-vs-constant leaves keep the zone-map / GPU scan
+paths (constant subexpressions are folded at parse time); computed leaves (`ExprCompare`,
+`ExprIsNull`) are a CPU scan reading only the columns they use, with three-valued logic,
+and also work row-wise for transactions and joins (pushed into a join's scan when they
+touch one table). `BETWEEN` / `IN` with computed operands are rewritten to comparisons.
+`UPDATE ... SET` takes expressions over the row's old values (cast to the column type);
+`INSERT ... VALUES` takes constant expressions. SQLSTATEs `22012`, `42883`, `42804`.
+Coverage: `test_sql_expr`.
+
+---
+
 ## Known Issues / Next Work
 
 ### Next Logical Steps

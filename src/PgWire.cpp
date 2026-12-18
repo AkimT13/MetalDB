@@ -259,6 +259,12 @@ const char* sqlStateFor(const std::string& m, bool userError) {
     if (m.rfind("column ", 0) == 0 && m.find("does not exist") != std::string::npos)
         return "42703";                                                       // undefined_column
     if (m.find("is ambiguous") != std::string::npos) return "42702";           // ambiguous_column
+    if (m.find("division by zero") != std::string::npos) return "22012";       // division_by_zero
+    if (m.rfind("unknown function", 0) == 0 || m.find("wrong number of arguments") != std::string::npos)
+        return "42883";                                                       // undefined_function
+    if (m.find("needs numbers") != std::string::npos || m.find("needs a number") != std::string::npos ||
+        m.find("needs text") != std::string::npos || m.find("but the expression is") != std::string::npos)
+        return "42804";                                                       // datatype_mismatch
     if (m.find("violates not-null constraint") != std::string::npos) return "23502";  // not_null_violation
     if (m.find("missing FROM-clause") != std::string::npos ||
         m.find("does not exist") != std::string::npos) return "42P01";         // undefined_table

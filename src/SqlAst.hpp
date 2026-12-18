@@ -35,6 +35,11 @@ enum class TokenKind {
     Le,
     Gt,
     Ge,
+    Plus,
+    Minus,
+    Slash,
+    Percent,
+    Concat,       // ||
     Semicolon,
     End,
 };
@@ -50,6 +55,31 @@ struct ColumnRef {
     std::string qualifier;  // table name / alias written before the column ("" if none)
 };
 
+// Scalar expression: arithmetic, string concatenation, functions, and (in SELECT /
+// HAVING / ORDER BY) aggregate calls. Column refs index the row being evaluated.
+struct Expr {
+    enum class Kind {
+        Column,     // column
+        Literal,    // literal (Number / String / Untyped / Null token)
+        Negate,     // -args[0]
+        Binary,     // args[0] <op> args[1]
+        Func,       // name(args...): coalesce, nullif, abs, round, length, upper, lower
+        Aggregate,  // name(args[0]) or count(*) (star): count, sum, min, max, avg
+        Name,       // unresolved identifier: an output alias (GROUP BY / ORDER BY only)
+    };
+    enum class Op { Add, Sub, Mul, Div, Mod, Concat };
+
+    Kind kind = Kind::Literal;
+    ColumnRef column;
+    Token literal;
+    Op op = Op::Add;
+    std::string name;  // Func / Aggregate (lower case) / Name
+    bool star = false;
+    std::vector<std::shared_ptr<Expr>> args;
+    mutable std::optional<ColType> type;  // result type, cached by inferExprType (nullopt: bare NULL)
+};
+using ExprPtr = std::shared_ptr<Expr>;
+
 struct SelectItem {
     enum class Kind {
         Column,
@@ -60,14 +90,20 @@ struct SelectItem {
         Min,
         Max,
         Avg,
+        Expr,    // anything else: `expr` holds the expression
     };
 
     Kind kind = Kind::Column;
     ColumnRef column;
+    ExprPtr expr;       // Kind::Expr
+    std::string alias;  // SELECT ... AS alias ("" if none)
 
-    bool isAggregate() const { return kind != Kind::Column && kind != Kind::Star; }
-    // Output header, e.g. "c1", "count(*)", "sum(c2)".
+    // A plain aggregate call (COUNT(*), SUM(c1), ...); expression items report false.
+    bool isAggregate() const { return kind != Kind::Column && kind != Kind::Star && kind != Kind::Expr; }
+    // Expression text, e.g. "c1", "count(*)", "sum(c2)", "c0 + c1".
     std::string header() const;
+    // Column name in the result: the alias if given, else header().
+    std::string outputName() const { return alias.empty() ? header() : alias; }
 };
 
 // Boolean WHERE expression tree.
@@ -76,6 +112,8 @@ struct WhereExpr {
         Compare,  // column <op> literal
         ColumnCompare,  // column <op> column (rhs)
         IsNull,   // column IS NULL (negated: IS NOT NULL)
+        ExprCompare,  // lhsExpr <op> rhsExpr (an expression is involved; CPU row scan)
+        ExprIsNull,   // lhsExpr IS NULL (negated: IS NOT NULL)
         Between,  // column BETWEEN lo AND hi   (literals[0], literals[1])
         In,       // column IN (literals...)
         And,
@@ -88,7 +126,8 @@ struct WhereExpr {
     Op op = Op::Eq;
     ColumnRef column;
     ColumnRef rhs;                 // ColumnCompare only
-    bool negated = false;          // IsNull only: IS NOT NULL
+    bool negated = false;          // IsNull / ExprIsNull: IS NOT NULL
+    ExprPtr lhsExpr, rhsExpr;      // ExprCompare / ExprIsNull
     std::vector<Token> literals;
     std::vector<std::shared_ptr<WhereExpr>> children;
 };
@@ -117,7 +156,8 @@ struct ParsedQuery {
     std::vector<SelectItem> selectItems;
     bool distinct = false;             // SELECT DISTINCT
     std::shared_ptr<WhereExpr> where;  // null when there is no WHERE clause
-    std::vector<ColumnRef> groupBy;    // empty when there is no GROUP BY
+    std::vector<ColumnRef> groupBy;    // GROUP BY, when every item is a plain column
+    std::vector<ExprPtr> groupItems;   // every GROUP BY item in order (expressions, positions, aliases)
     std::vector<OrderKey> orderBy;
     bool hasLimit = false;
     uint64_t limit = 0;
@@ -126,7 +166,8 @@ struct ParsedQuery {
 
 struct Assignment {
     ColumnRef column;
-    Token literal;
+    Token literal;  // when `expr` is a literal
+    ExprPtr expr;   // SET cN = expr (may reference the row's current values)
 };
 
 struct ParsedStatement {
@@ -163,6 +204,7 @@ struct ParsedStatement {
 };
 
 bool equalsIgnoreCase(const std::string& lhs, const char* rhs);
+std::string exprToString(const Expr& e);  // SqlExpr.cpp
 const char* colTypeName(ColType type);
 
 }  // namespace sql

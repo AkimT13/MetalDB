@@ -135,7 +135,7 @@ int main() {
         assert(r3 == "OK\nc0\n1\n2\nEND\n");
 
         std::string r3b = sendQuery(fd, "SELECT c0 FROM '/tmp/sql_server' WHERE c0 = 1 AND");
-        assert(r3b.rfind("ERR\texpected predicate column", 0) == 0);
+        assert(r3b.rfind("ERR\texpected an expression", 0) == 0);
 
         std::string r4 = sendQuery(fd, "");
         assert(r4 == "ERR\tempty request\nEND\n");

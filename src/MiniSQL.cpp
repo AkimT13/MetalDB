@@ -20,6 +20,7 @@
 
 #include "Csv.hpp"
 #include "Engine.hpp"
+#include "SqlExpr.hpp"
 #include "SqlParser.hpp"
 #include "Table.hpp"
 #include "ValueTypes.hpp"
@@ -265,6 +266,8 @@ void validateQueryShape(const std::vector<ColType>& types, const ParsedQuery& qu
 
     for (const auto& item : query.selectItems) {
         switch (item.kind) {
+            case SelectItem::Kind::Expr:
+                throw std::invalid_argument("expressions in the SELECT list are not supported here");
             case SelectItem::Kind::Star:
                 hasStar = true;
                 break;
@@ -672,12 +675,23 @@ MiniSQLResult executeDelete(Engine& engine, const ParsedStatement& stmt) {
 MiniSQLResult executeUpdate(Engine& engine, const ParsedStatement& stmt) {
     Table& table = openExistingTable(engine, stmt.query.tableName);
 
+    // Literal assignments are coerced once; expressions are type-checked now (so a
+    // bad one fails even when no row matches) and evaluated per row on its old values.
+    const auto types = columnTypes(table);
     std::vector<std::pair<uint16_t, ColValue>> sets;
+    std::vector<std::pair<uint16_t, const Expr*>> computed;
     for (const auto& a : stmt.assignments) {
         if (a.column.index >= table.numColumns())
             throw std::invalid_argument("column " + a.column.text + " out of bounds");
-        sets.emplace_back(a.column.index,
-                          coerceLiteral(a.literal, table.columnFile(a.column.index).colType(), a.column.index));
+        if (!a.expr || a.expr->kind == Expr::Kind::Literal) {
+            sets.emplace_back(a.column.index, coerceLiteral(a.literal, types[a.column.index], a.column.index));
+            continue;
+        }
+        const auto t = inferExprType(*a.expr, types);
+        if (t && (*t == ColType::STRING) != (types[a.column.index] == ColType::STRING))
+            throw std::invalid_argument("column " + a.column.text + " is " + colTypeName(types[a.column.index]) +
+                                        " but the expression is " + colTypeName(*t));
+        computed.emplace_back(a.column.index, a.expr.get());
     }
 
     const auto rowIDs = executeWhere(table, stmt.query);
@@ -691,8 +705,10 @@ MiniSQLResult executeUpdate(Engine& engine, const ParsedStatement& stmt) {
             if (!cell) throw std::runtime_error("row " + std::to_string(rowID) + " vanished during UPDATE");
             row.push_back(std::move(*cell));
         }
-        for (const auto& [col, value] : sets) row[col] = value;
-        newRows.push_back(std::move(row));
+        std::vector<ColValue> updated = row;
+        for (const auto& [col, value] : sets) updated[col] = value;
+        for (const auto& [col, expr] : computed) updated[col] = castForAssignment(evalExpr(*expr, row), types[col], col);
+        newRows.push_back(std::move(updated));
     }
 
     const size_t n = rowIDs.size();
@@ -826,9 +842,17 @@ std::vector<std::string> statementTables(const ParsedQuery& query) {
     return names;
 }
 
+ExprPtr cloneExpr(const Expr& e) {
+    auto copy = std::make_shared<Expr>(e);
+    for (auto& a : copy->args) a = cloneExpr(*a);
+    return copy;
+}
+
 std::shared_ptr<WhereExpr> cloneWhere(const WhereExpr& e) {
     auto copy = std::make_shared<WhereExpr>(e);
     for (auto& child : copy->children) child = cloneWhere(*child);
+    if (copy->lhsExpr) copy->lhsExpr = cloneExpr(*copy->lhsExpr);
+    if (copy->rhsExpr) copy->rhsExpr = cloneExpr(*copy->rhsExpr);
     return copy;
 }
 
@@ -839,6 +863,26 @@ void forEachLeaf(WhereExpr& e, F&& f) {
     } else {
         f(e);
     }
+}
+
+// Every column a predicate reads (leaf columns and columns inside expressions).
+template <class F>
+void forEachLeafColumn(WhereExpr& e, F&& f) {
+    forEachLeaf(e, [&](WhereExpr& leaf) {
+        switch (leaf.kind) {
+            case WhereExpr::Kind::ExprCompare:
+            case WhereExpr::Kind::ExprIsNull:
+                if (leaf.lhsExpr) forEachExprColumn(*leaf.lhsExpr, f);
+                if (leaf.rhsExpr) forEachExprColumn(*leaf.rhsExpr, f);
+                break;
+            case WhereExpr::Kind::ColumnCompare:
+                f(leaf.column);
+                f(leaf.rhs);
+                break;
+            default:
+                f(leaf.column);
+        }
+    });
 }
 
 char joinKeyClass(ColType t) {
@@ -934,10 +978,7 @@ JoinPlan planJoin(Engine& engine, const ParsedQuery& query) {
     }
     if (q.where) {
         q.where = cloneWhere(*query.where);
-        forEachLeaf(*q.where, [&](WhereExpr& leaf) {
-            resolve(leaf.column);
-            if (leaf.kind == WhereExpr::Kind::ColumnCompare) resolve(leaf.rhs);
-        });
+        forEachLeafColumn(*q.where, [&](ColumnRef& ref) { resolve(ref); });
     }
     for (auto& key : q.groupBy) resolve(key);
     for (auto& key : q.orderBy) {
@@ -989,10 +1030,7 @@ JoinPlan planJoin(Engine& engine, const ParsedQuery& query) {
         std::vector<std::shared_ptr<WhereExpr>> rest;
         for (const auto& c : conjuncts) {
             std::vector<bool> touches(plan.sources.size(), false);
-            forEachLeaf(*c, [&](WhereExpr& leaf) {
-                touches[sourceOf(leaf.column.index)] = true;
-                if (leaf.kind == WhereExpr::Kind::ColumnCompare) touches[sourceOf(leaf.rhs.index)] = true;
-            });
+            forEachLeafColumn(*c, [&](ColumnRef& ref) { touches[sourceOf(ref.index)] = true; });
             if (std::count(touches.begin(), touches.end(), true) != 1 ||
                 plan.sources[std::find(touches.begin(), touches.end(), true) - touches.begin()].nullable) {
                 rest.push_back(c);
@@ -1005,10 +1043,7 @@ JoinPlan planJoin(Engine& engine, const ParsedQuery& query) {
                 ref.text = "c" + std::to_string(ref.index);
                 ref.qualifier.clear();
             };
-            forEachLeaf(*local, [&](WhereExpr& leaf) {
-                toLocal(leaf.column);
-                if (leaf.kind == WhereExpr::Kind::ColumnCompare) toLocal(leaf.rhs);
-            });
+            forEachLeafColumn(*local, toLocal);
             src.pushed.push_back(local);
         }
         if (rest.size() == 1) {
@@ -1036,10 +1071,7 @@ JoinPlan planJoin(Engine& engine, const ParsedQuery& query) {
             plan.sources[j + 1].needed[r] = true;
         }
     if (plan.residual)
-        forEachLeaf(*plan.residual, [&](WhereExpr& leaf) {
-            need(leaf.column.index);
-            if (leaf.kind == WhereExpr::Kind::ColumnCompare) need(leaf.rhs.index);
-        });
+        forEachLeafColumn(*plan.residual, [&](ColumnRef& ref) { need(ref.index); });
     return plan;
 }
 
@@ -1279,6 +1311,14 @@ private:
 };
 
 MiniSQLResult executeSelect(Engine& engine, const ParsedQuery& query) {
+    for (const auto& item : query.selectItems)
+        if (item.kind == SelectItem::Kind::Expr || !item.alias.empty())
+            throw std::invalid_argument("expressions and aliases in the SELECT list are not supported yet");
+    for (const auto& key : query.orderBy)
+        if (key.position == 0 && key.item.kind == SelectItem::Kind::Expr)
+            throw std::invalid_argument("ORDER BY expressions are not supported yet");
+    if (query.groupItems.size() != query.groupBy.size())
+        throw std::invalid_argument("GROUP BY expressions are not supported yet");
     if (!query.joins.empty()) return executeJoinSelect(engine, query);
     Table& table = openExistingTable(engine, query.tableName);
     validateQueryShape(table, query);
@@ -1339,8 +1379,8 @@ MiniSQLResult executeSelect(Engine& engine, const ParsedQuery& query) {
             result.headers.resize(visible);
             result.types.resize(visible);
             for (auto& row : result.rows) row.resize(visible);
-        for (auto& row : result.nulls)
-            if (row.size() > visible) row.resize(visible);
+            for (auto& row : result.nulls)
+                if (row.size() > visible) row.resize(visible);
             return result;
         }
     }
