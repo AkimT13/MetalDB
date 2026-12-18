@@ -399,20 +399,29 @@ private:
         expect(TokenKind::End, "end of statement");
     }
 
-    // CREATE TABLE '<path>' (UINT32, STRING, ...)   or   (c0 UINT32, c1 STRING, ...)
+    // CREATE TABLE '<path>' (UINT32, STRING, ...)   or   (c0 UINT32, c1 STRING, ...);
+    // any column may be followed by NOT NULL (or NULL, the default).
     void parseCreateTable(ParsedStatement& stmt) {
         expectKeyword("TABLE");
         stmt.query.tableName = expectTablePath();
         expect(TokenKind::LParen, "(");
         do {
             Token token = expect(TokenKind::Identifier, "column type");
-            if (peek().kind == TokenKind::Identifier) {
+            if (peek().kind == TokenKind::Identifier && !isKeyword("NOT") && !isKeyword("NULL")) {  // cN TYPE
                 const ColumnRef ref = parseColumnRef(token);
                 if (ref.index != stmt.columnTypes.size())
                     throw std::invalid_argument("CREATE TABLE columns must be named c0, c1, ... in order");
                 token = expect(TokenKind::Identifier, "column type");
             }
             stmt.columnTypes.push_back(parseColType(token));
+            bool notNull = false;
+            if (matchKeyword("NOT")) {
+                expectKeyword("NULL");
+                notNull = true;
+            } else {
+                (void)matchKeyword("NULL");
+            }
+            stmt.columnNotNull.push_back(notNull);
         } while (match(TokenKind::Comma));
         expect(TokenKind::RParen, ")");
         if (stmt.columnTypes.size() > 0xFFFFu)

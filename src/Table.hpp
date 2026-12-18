@@ -23,7 +23,8 @@ public:
     // Constructors
     Table(const std::string &path, uint16_t pageSize, uint16_t numColumns);  // all UINT32
     Table(const std::string &path, uint16_t pageSize,                        // typed columns
-          const std::vector<ColType>& colTypes);
+          const std::vector<ColType>& colTypes,
+          const std::vector<bool>& notNull = {});                            // NOT NULL per column
     Table(const std::string &path);  // open existing
     ~Table();
     Table(const Table&) = delete;             // owns file descriptors
@@ -37,6 +38,12 @@ public:
         return types;
     }
     size_t rowsRecorded() const { return rowIndex_.rowsRecorded(); }
+    bool notNull(uint16_t col) const { return col < mp_.notNull.size() && mp_.notNull[col]; }
+    std::vector<bool> notNullFlags() const {
+        std::vector<bool> flags(cols_.size(), false);
+        for (uint16_t c = 0; c < cols_.size(); ++c) flags[c] = notNull(c);
+        return flags;
+    }
     std::vector<uint32_t> whereBetween(uint16_t colIdx, ValueType lo, ValueType hi);
     std::vector<uint32_t> scanPredicate(const Predicate& predicate);
     std::vector<uint32_t> whereAnd(const std::vector<Predicate>& predicates);
@@ -67,7 +74,8 @@ public:
     std::vector<uint32_t> applyAtomic(const std::vector<uint32_t>& deleteRowIDs,
                                       const std::vector<std::vector<ColValue>>& inserts);
 
-    // Throws std::invalid_argument unless `values` matches the schema exactly.
+    // Throws std::invalid_argument unless `values` matches the schema exactly
+    // (types, and no NULL in a NOT NULL column).
     void validateRow(const std::vector<ColValue>& values) const;
 
     // Throws std::runtime_error if `inserts` (after `freedPerColumn` slots are

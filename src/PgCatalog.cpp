@@ -151,6 +151,7 @@ struct TableInfo {
     std::string name;  // relative to the data directory, without .mdb
     int oid = 0;
     std::vector<ColType> types;
+    std::vector<bool> notNull;
     uint64_t rows = 0;
     uint64_t bytes = 0;
 };
@@ -193,6 +194,7 @@ std::vector<TableInfo> listTables(Engine& engine) {
             std::lock_guard<std::mutex> lk(engine.tableMutex(t.name));
             Table& table = engine.openTable(t.name);
             t.types = table.columnTypes();
+            t.notNull = table.notNullFlags();
             t.rows = table.rowCount();
             const std::string base = engine.resolveTableBase(t.name);
             t.bytes = fileSize(base + ".mdb") + fileSize(base + ".mdb.idx") + fileSize(base + ".mdb.wal");
@@ -327,7 +329,7 @@ std::string attributeValue(const SelectItemText& it, const TableInfo& t, size_t 
     if (contains(e, "format_type")) return pgTypeName(type);
     if (contains(e, "pg_get_expr") || contains(e, "adbin")) return kNull;  // no defaults
     if (contains(e, "attname")) return "c" + std::to_string(col);
-    if (contains(e, "attnotnull")) return "f";                             // columns accept NULL
+    if (contains(e, "attnotnull")) return col < t.notNull.size() && t.notNull[col] ? "t" : "f";
     if (contains(e, "collname") || contains(e, "attcollation")) return kNull;
     if (contains(e, "attidentity") || contains(e, "attgenerated")) return "";
     if (contains(e, "attnum")) return std::to_string(col + 1);
@@ -360,7 +362,7 @@ std::string infoSchemaValue(const std::string& column, const TableInfo& t, size_
     if (c == "data_type") return pgTypeName(type);
     if (c == "udt_name") return pgUdtName(type);
     if (c == "udt_schema") return "pg_catalog";
-    if (c == "is_nullable") return "YES";
+    if (c == "is_nullable") return col < t.notNull.size() && t.notNull[col] ? "NO" : "YES";
     if (c == "column_default") return kNull;
     if (c == "numeric_precision")
         return type == ColType::STRING ? kNull : (type == ColType::FLOAT ? "24" : type == ColType::DOUBLE ? "53" : "64");

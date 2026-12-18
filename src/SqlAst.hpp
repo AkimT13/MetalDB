@@ -149,6 +149,7 @@ struct ParsedStatement {
     bool explain = false;                       // EXPLAIN <statement>
     ParsedQuery query;                          // Select; tableName/where also used by Delete/Update
     std::vector<ColType> columnTypes;           // CreateTable
+    std::vector<bool> columnNotNull;            // CreateTable: NOT NULL per column
     std::vector<std::vector<Token>> insertRows; // Insert: literal tokens, coerced at execution time
     std::vector<Assignment> assignments;        // Update
 

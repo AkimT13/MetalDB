@@ -196,7 +196,12 @@ Joins:
 
 Write / catalog statements:
 - `CREATE TABLE '/tmp/demo' (UINT32, STRING)` or `(c0 UINT32, c1 STRING)`;
-  types are `UINT32`, `INT64`, `FLOAT`, `DOUBLE`, `STRING`
+  types are `UINT32`, `INT64`, `FLOAT`, `DOUBLE`, `STRING`. Columns accept NULL unless
+  declared `NOT NULL` (`(c0 UINT32 NOT NULL, c1 STRING)`); a statement that would store
+  NULL there fails as a whole with `null value in column cN violates not-null constraint`
+  (SQLSTATE `23502`). The constraint is kept in the table file (bit 7 of the column's
+  type byte; older files read as nullable), shown by `DESCRIBE` (`UINT32 NOT NULL`), and
+  reported to PostgreSQL clients through `attnotnull` / `is_nullable`.
 - `INSERT INTO '/tmp/demo' VALUES (1, 'a'), (2, NULL)` — literals are coerced to each
   column's type and the whole statement is validated before any row is written; `NULL`
   is accepted for any column (also in `UPDATE ... SET cN = NULL`). A NULL cell takes no

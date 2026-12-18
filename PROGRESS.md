@@ -700,6 +700,15 @@ Coverage: psycopg 3 (NULL params, text and binary NULL results, `UPDATE ... = NU
 psycopg2, `test_c_api`, `python/test_mdb.py`, `test_copy`, `test_sql_nulls` (text output,
 NULL `$n`).
 
+**NOT NULL (done).** `CREATE TABLE ... (c0 UINT32 NOT NULL, ...)` (also the unnamed
+`(UINT32 NOT NULL, ...)` form). Stored in bit 7 of the column's type byte in the master
+page, so existing tables open as nullable with no migration. Enforced in
+`Table::validateRow`, i.e. before anything is logged, for INSERT, UPDATE, COPY FROM, the C
+API, and statements inside transactions (where it fails the transaction). Preserved by
+`mdb compact`; shown by `DESCRIBE`; the PostgreSQL catalog reports it; SQLSTATE `23502`.
+Coverage: `test_sql_nulls` (atomic rejection, UPDATE, COPY, transactions, reopen, compact)
+and psycopg 3.
+
 ---
 
 ## Known Issues / Next Work

@@ -8,6 +8,9 @@
 #include "../QuerySession.hpp"
 #include "../Session.hpp"
 #include "../Table.hpp"
+#include "../TableTools.hpp"
+
+#include <fstream>
 
 #include <cstdio>
 #include <cstdlib>
@@ -181,6 +184,62 @@ void testJoinsAndTransactions(Engine& e) {
     expect(e, "SELECT COUNT(c1) FROM t", {{"3"}});
 }
 
+void expectError(Engine& e, const std::string& sql, const std::string& needle) {
+    try {
+        run(e, sql);
+        check(false, sql + " should fail with '" + needle + "'");
+    } catch (const std::invalid_argument& ex) {
+        check(std::string(ex.what()).find(needle) != std::string::npos, sql + ": error '" + ex.what() + "'");
+    }
+}
+
+void testNotNull(Engine& e) {
+    run(e, "CREATE TABLE nn (c0 UINT32 NOT NULL, c1 STRING NULL, c2 DOUBLE)");
+    run(e, "CREATE TABLE nn2 (STRING NOT NULL, INT64)");
+    expect(e, "DESCRIBE nn", {{"c0", "UINT32 NOT NULL"}, {"c1", "STRING"}, {"c2", "DOUBLE"}});
+    expect(e, "DESCRIBE nn2", {{"c0", "STRING NOT NULL"}, {"c1", "INT64"}});
+    run(e, "INSERT INTO nn VALUES (1, NULL, NULL)");
+    const std::string violation = "null value in column c0 violates not-null constraint";
+    expectError(e, "INSERT INTO nn VALUES (2, 'x', 1), (NULL, 'y', 2)", violation);
+    expect(e, "SELECT COUNT(*) FROM nn", {{"1"}});  // the whole statement was rejected
+    expectError(e, "UPDATE nn SET c0 = NULL", violation);
+    expect(e, "SELECT c0 FROM nn", {{"1"}});
+    run(e, "UPDATE nn SET c1 = NULL, c2 = NULL");
+    expectError(e, "INSERT INTO nn2 VALUES (NULL, 5)", violation);
+    // CSV: an empty field in a NOT NULL column rejects the whole file.
+    {
+        std::ofstream(std::string(kDir) + "/nn.csv") << "3,a,1\n,b,2\n";
+    }
+    expectError(e, "COPY nn FROM 'nn.csv'", violation);
+    expect(e, "SELECT COUNT(*) FROM nn", {{"1"}});
+    // Inside a transaction the violation fails the transaction.
+    Session s(e);
+    s.execute("BEGIN");
+    s.execute("INSERT INTO nn VALUES (4, 'ok', 1)");
+    bool threw = false;
+    try {
+        s.execute("INSERT INTO nn VALUES (NULL, 'bad', 1)");
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw && s.status() == Session::Status::Failed, "NOT NULL violation fails the transaction");
+    s.execute("ROLLBACK");
+    expect(e, "SELECT COUNT(*) FROM nn", {{"1"}});
+}
+
+void testNotNullPersists() {
+    Engine e;  // the constraint lives in the table file: survives reopen and compact
+    e.setDataDir(kDir);
+    expectError(e, "INSERT INTO nn VALUES (NULL, 'z', 1)", "violates not-null constraint");
+    check(tools::compactTable(std::string(kDir) + "/nn") == 1, "compact nn");
+    Engine e2;
+    e2.setDataDir(kDir);
+    expectError(e2, "INSERT INTO nn VALUES (NULL, 'z', 1)", "violates not-null constraint");
+    expect(e2, "DESCRIBE nn", {{"c0", "UINT32 NOT NULL"}, {"c1", "STRING"}, {"c2", "DOUBLE"}});
+    run(e2, "INSERT INTO nn VALUES (9, NULL, NULL)");
+    expect(e2, "SELECT COUNT(*) FROM nn WHERE c1 IS NULL", {{"2"}});
+}
+
 // Reference three-valued evaluation over random predicate trees.
 struct RefRow {
     std::optional<uint32_t> a;
@@ -290,7 +349,9 @@ int main() {
         testOrdering(e);
         testJoinsAndTransactions(e);
         testRandomized(e);
+        testNotNull(e);
     }
+    testNotNullPersists();
     {
         Engine e;  // NULLs survive reopening the tables
         e.setDataDir(kDir);

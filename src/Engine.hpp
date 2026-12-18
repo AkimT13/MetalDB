@@ -17,7 +17,8 @@ public:
     Table& createTable(const std::string& name, uint16_t numCols, uint16_t pageSize = 4096);
     Table& createTypedTable(const std::string& name,
                             const std::vector<ColType>& colTypes,
-                            uint16_t pageSize = 4096);
+                            uint16_t pageSize = 4096,
+                            const std::vector<bool>& notNull = {});
     Table& openTable(const std::string& name);
     void flush(const std::string& name);
 

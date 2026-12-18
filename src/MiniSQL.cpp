@@ -628,7 +628,7 @@ MiniSQLResult executeCreateTable(Engine& engine, const ParsedStatement& stmt) {
     const std::string& name = stmt.query.tableName;
     if (engine.tableExists(name))
         throw std::invalid_argument("table already exists");
-    engine.createTypedTable(name, stmt.columnTypes);
+    engine.createTypedTable(name, stmt.columnTypes, 4096, stmt.columnNotNull);
 
     MiniSQLResult result;
     result.headers.push_back("created");
@@ -706,7 +706,8 @@ MiniSQLResult executeDescribe(Engine& engine, const ParsedStatement& stmt) {
     result.headers = {"column", "type"};
     result.types = {ColType::STRING, ColType::STRING};
     for (uint16_t c = 0; c < table.numColumns(); ++c)
-        result.rows.push_back({"c" + std::to_string(c), colTypeName(table.columnFile(c).colType())});
+        result.rows.push_back({"c" + std::to_string(c), std::string(colTypeName(table.columnFile(c).colType())) +
+                                                            (table.notNull(c) ? " NOT NULL" : "")});
     return result;
 }
 

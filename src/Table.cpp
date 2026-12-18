@@ -240,13 +240,13 @@ Table::Table(const std::string& path, uint16_t pageSize, uint16_t numColumns)
 }
 
 Table::Table(const std::string& path, uint16_t pageSize,
-             const std::vector<ColType>& colTypes)
+             const std::vector<ColType>& colTypes, const std::vector<bool>& notNull)
   : path_(path), fd_(-1), rowIndex_(path, static_cast<uint16_t>(colTypes.size())), wal_(path) {
     validateGeometry(pageSize, colTypes.size());
     fd_ = open(path_.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0666);
     if (fd_ < 0) throw std::runtime_error("cannot create table file '" + path_ + "': " + std::strerror(errno));
     const uint16_t numCols = static_cast<uint16_t>(colTypes.size());
-    mp_ = MasterPage::initnew(fd_, pageSize, colTypes);
+    mp_ = MasterPage::initnew(fd_, pageSize, colTypes, notNull);
     cols_.clear();
     cols_.reserve(numCols);
     for (uint16_t c = 0; c < numCols; ++c)
@@ -308,6 +308,8 @@ void Table::validateRow(const std::vector<ColValue>& values) const {
     for (size_t c = 0; c < values.size(); ++c) {
         if (values[c].type != cols_[c].colType())
             throw std::invalid_argument("value type does not match column c" + std::to_string(c));
+        if (values[c].null && notNull(static_cast<uint16_t>(c)))
+            throw std::invalid_argument("null value in column c" + std::to_string(c) + " violates not-null constraint");
     }
 }
 

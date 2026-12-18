@@ -110,6 +110,14 @@ def run_psycopg3(port):
     bcur = conn.cursor(binary=True)
     bcur.execute("SELECT c0, c2, sum(c2) FROM maybe WHERE c0 IS NULL OR c0 = %s GROUP BY c0, c2 ORDER BY c0", (3,))
     check(bcur.fetchall() == [(3, None, None), (None, None, None)], "psycopg3 binary NULLs")
+    cur.execute("CREATE TABLE strict (c0 UINT32 NOT NULL, c1 STRING)")
+    cur.execute("SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = %s", ("strict",))
+    check(cur.fetchall() == [("c0", "NO"), ("c1", "YES")], "psycopg3 is_nullable reflects NOT NULL")
+    try:
+        cur.execute("INSERT INTO strict VALUES (%s, %s)", (None, "x"))
+        check(False, "psycopg3 NOT NULL violation should raise")
+    except psycopg.Error as ex:
+        check(ex.sqlstate == "23502", "psycopg3 not_null_violation SQLSTATE")
     cur.execute("UPDATE maybe SET c1 = %s WHERE c0 = %s", (None, 3))
     cur.execute("SELECT count(c1) FROM maybe")
     check(cur.fetchone() == (1,), "psycopg3 UPDATE to NULL parameter")

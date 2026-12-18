@@ -409,7 +409,7 @@ uint64_t compactTable(const std::string& base) {
     std::vector<std::string> newSuffixes;
     {
         Table src(tableFilePath(base));
-        auto dst = std::make_unique<Table>(tableFilePath(tmpBase), src.pageSize(), src.columnTypes());
+        auto dst = std::make_unique<Table>(tableFilePath(tmpBase), src.pageSize(), src.columnTypes(), src.notNullFlags());
         const uint16_t ncols = static_cast<uint16_t>(src.numColumns());
 
         std::vector<std::vector<ColValue>> batch;

@@ -336,9 +336,10 @@ Table& Engine::createTable(const std::string& name, uint16_t numCols, uint16_t p
 
 Table& Engine::createTypedTable(const std::string& name,
                                 const std::vector<ColType>& colTypes,
-                                uint16_t pageSize) {
+                                uint16_t pageSize,
+                                const std::vector<bool>& notNull) {
     recoverJournal();
-    auto p = std::make_shared<Table>(tablePath(name), pageSize, colTypes);
+    auto p = std::make_shared<Table>(tablePath(name), pageSize, colTypes, notNull);
     std::lock_guard<std::mutex> g(registryMutex_);
     p->setSyncCommit(syncCommit_);
     tables_[name] = p;
