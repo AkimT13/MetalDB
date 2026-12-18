@@ -217,8 +217,8 @@ void testErrors(Engine& e) {
     expectError(e, "SELECT u.c9 FROM users u JOIN orders o ON u.c0 = o.c1", "column u.c9 does not exist");
     expectError(e, "SELECT c9 FROM users u JOIN orders o ON u.c0 = o.c1", "column c9 does not exist");
     expectError(e, "SELECT * FROM users JOIN users ON users.c0 = users.c0", "specified more than once");
-    expectError(e, "SELECT * FROM users u LEFT JOIN orders o ON u.c0 = o.c1", "only INNER JOIN");
-    expectError(e, "SELECT * FROM users u CROSS JOIN orders o", "only INNER JOIN");
+    expectError(e, "SELECT * FROM users u CROSS JOIN orders o", "CROSS / NATURAL joins are not supported");
+    expectError(e, "SELECT * FROM users u NATURAL JOIN orders o", "CROSS / NATURAL joins are not supported");
     expectError(e, "SELECT * FROM users u, orders o", "comma-separated");
     expectError(e, "SELECT * FROM users u JOIN orders o USING (c0)", "USING");
     expectError(e, "SELECT * FROM users u JOIN orders o ON u.c0 < o.c1", "joins compare columns for equality");
@@ -233,6 +233,41 @@ void testErrors(Engine& e) {
     expectRows(e, "SELECT users.c1 FROM users WHERE users.c2 = 25", {{"cyd"}});
     expectError(e, "SELECT x.c1 FROM users t", "missing FROM-clause entry for table \"x\"");
     expectRows(e, "SELECT c1 FROM users LIMIT 1", {{"ada"}});  // LIMIT is not an alias
+}
+
+// Outer joins NULL-extend the side without a partner ("" is how a NULL cell reads).
+void testOuterJoins(Engine& e) {
+    expectRows(e, "SELECT u.c1, o.c0 FROM users u LEFT JOIN orders o ON u.c0 = o.c1 ORDER BY u.c0, o.c0",
+               {{"ada", "10"}, {"ada", "11"}, {"bob", "12"}, {"cyd", ""}, {"dee", "14"}});
+    const auto r = executeMiniSQL(e, "SELECT u.c1, o.c0, o.c3 FROM users u LEFT OUTER JOIN orders o ON u.c0 = o.c1 WHERE u.c0 = 3");
+    check(r.rows.size() == 1 && !r.isNull(0, 0) && r.isNull(0, 1) && r.isNull(0, 2), "LEFT JOIN marks NULL cells");
+    expectRows(e, "SELECT u.c1, o.c0 FROM users u RIGHT JOIN orders o ON u.c0 = o.c1 ORDER BY o.c0",
+               {{"ada", "10"}, {"ada", "11"}, {"bob", "12"}, {"", "13"}, {"dee", "14"}});
+    expectRows(e, "SELECT u.c1, o.c0 FROM users u FULL OUTER JOIN orders o ON u.c0 = o.c1 ORDER BY u.c0, o.c0",
+               {{"ada", "10"}, {"ada", "11"}, {"bob", "12"}, {"cyd", ""}, {"dee", "14"}, {"", "13"}});
+    // COUNT(col) skips the NULL-extended cells.
+    expectRows(e, "SELECT u.c1, COUNT(o.c0), COUNT(*), SUM(o.c2) FROM users u LEFT JOIN orders o ON u.c0 = o.c1 GROUP BY u.c1",
+               {{"ada", "2", "2", "8"}, {"bob", "1", "1", "9"}, {"cyd", "0", "1", ""}, {"dee", "1", "1", "4"}});
+    // Anti-join: the IS NULL test must run after the join, not in the scan of orders.
+    const std::string anti = "SELECT u.c1 FROM users u LEFT JOIN orders o ON u.c0 = o.c1 WHERE o.c0 IS NULL";
+    expectRows(e, anti, {{"cyd"}});
+    check(planHas(e, anti, "Filter (joined rows): o.c0 IS NULL"), "filter on the NULL-extended side stays after the join");
+    check(planHas(e, anti, "Join: CPU hash LEFT join ON u.c0 = o.c1"), "EXPLAIN names the join type");
+    // Filters on the preserved side are still pushed into its scan.
+    const std::string kept = "SELECT u.c1, o.c0 FROM users u LEFT JOIN orders o ON u.c0 = o.c1 WHERE u.c2 = 41 ORDER BY 1";
+    expectRows(e, kept, {{"bob", "12"}, {"dee", "14"}});
+    check(planHas(e, kept, "Filter: c2 = 41"), "preserved-side filter pushed down");
+    // Three-valued logic on NULL-extended cells.
+    expectRows(e, "SELECT u.c1 FROM users u LEFT JOIN orders o ON u.c0 = o.c1 WHERE NOT (o.c2 > 3)", {{"ada"}});
+    // Chains: a NULL-extended key joins nothing further (LEFT keeps the row, INNER drops it).
+    expectRows(e,
+               "SELECT u.c1, o.c0, i.c0 FROM users u LEFT JOIN orders o ON u.c0 = o.c1 LEFT JOIN items i ON i.c1 = o.c3 "
+               "ORDER BY u.c0, o.c0, i.c0",
+               {{"ada", "10", "1"}, {"ada", "10", "4"}, {"ada", "11", "2"}, {"bob", "12", "1"},
+                {"bob", "12", "4"}, {"cyd", "", ""}, {"dee", "14", "3"}});
+    expectRows(e, "SELECT COUNT(*) FROM users u LEFT JOIN orders o ON u.c0 = o.c1 JOIN items i ON i.c1 = o.c3", {{"6"}});
+    // RIGHT JOIN with a filter on the NULL-extended (left) side.
+    expectRows(e, "SELECT o.c0 FROM users u RIGHT JOIN orders o ON u.c0 = o.c1 WHERE u.c1 IS NULL", {{"13"}});
 }
 
 void testTransactionsAndCopy(Engine& e) {
@@ -339,6 +374,7 @@ int main() {
     testPushdown(e);
     testColumnCompare(e);
     testErrors(e);
+    testOuterJoins(e);
     testTransactionsAndCopy(e);
     testRandomized(e);
     testConcurrency(e);

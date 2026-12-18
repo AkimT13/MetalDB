@@ -659,7 +659,7 @@ with the scans forced onto the GPU path (on a Mac) and the CPU, and the concurre
 
 ---
 
-### NULL Support (in progress)
+### NULL Support and Outer Joins (complete)
 
 **Storage (done).** A NULL cell is the reserved row-index slot ID `kNullSlot` (`0xFFFFFFFF`)
 with no value stored anywhere: no page or row-index format change, and no space used.
@@ -709,6 +709,17 @@ API, and statements inside transactions (where it fails the transaction). Preser
 Coverage: `test_sql_nulls` (atomic rejection, UPDATE, COPY, transactions, reopen, compact)
 and psycopg 3.
 
+**Outer joins (done).** `LEFT` / `RIGHT` / `FULL [OUTER] JOIN` in the hash join: probe rows
+with no partner are NULL-extended (LEFT / FULL), and build rows nothing matched are emitted
+with every earlier column NULL (RIGHT / FULL). The planner marks tables an outer join can
+NULL-extend and never pushes WHERE conjuncts on them into their scans (pushing would turn
+"no partner" into a NULL-extended row instead of filtering it: the anti-join
+`WHERE b.c0 IS NULL`); preserved-side conjuncts are still pushed down. A NULL-extended key
+joins nothing further in a chain. EXPLAIN names the join type.
+Coverage: `test_sql_join` (all three types, COUNT over NULL-extended cells, anti-join with
+its EXPLAIN placement, preserved-side pushdown, chains of LEFT and LEFT + INNER, RIGHT with
+a filter); disabling the pushdown rule makes it fail; psycopg 3 LEFT JOIN.
+
 ---
 
 ## Known Issues / Next Work
@@ -716,7 +727,7 @@ and psycopg 3.
 ### Next Logical Steps
 
 - GPU hash join (build / probe kernels; today the join step is CPU, only its scans use the GPU)
-- `HAVING`, arithmetic expressions
+- `HAVING`, arithmetic expressions, subqueries
 - TLS + SCRAM authentication for `pgserve`
 
 ### GPU Group By Performance

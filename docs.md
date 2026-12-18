@@ -172,12 +172,12 @@ Supported query shape:
   (`d.c0`, or `name.c0` without an alias)
 
 Joins:
-- `SELECT ... FROM a [AS x] [INNER] JOIN b [AS y] ON x.cN = y.cM [AND x.cP = y.cQ ...]
+- `SELECT ... FROM a [AS x] [INNER | LEFT | RIGHT | FULL [OUTER]] JOIN b [AS y] ON x.cN = y.cM [AND x.cP = y.cQ ...]
   [JOIN c ...]`, followed by the usual `WHERE` / `GROUP BY` / `ORDER BY` / `LIMIT`
 - any number of tables, left-deep; each `ON` compares a column of the table being joined
   with a column of an earlier one. Self-joins work with aliases.
 - key types must match in kind: integers with integers (UINT32 = INT64 is fine), FLOAT /
-  DOUBLE with each other, STRING with STRING. NaN never matches.
+  DOUBLE with each other, STRING with STRING. NaN and NULL never match.
 - columns are referenced as `alias.cN` (the alias defaults to the table name). An
   unqualified `cN` is accepted when only one table has that column, and is otherwise
   rejected as ambiguous. `*` and `alias.*` expand in FROM order.
@@ -191,8 +191,12 @@ Joins:
   `COPY (SELECT ... JOIN ...) TO`, transactions (pending rows join), and prepared
   statements all work as on one table
 - a join locks each of its tables for the duration of the statement, in a fixed order
-- not supported: `LEFT` / `RIGHT` / `FULL` / `CROSS` / `NATURAL` joins, `USING`,
-  comma-separated `FROM` lists, and non-equality `ON` conditions (put those in `WHERE`)
+- `LEFT` / `RIGHT` / `FULL [OUTER] JOIN`: rows without a partner are kept with the
+  other side's columns NULL. `WHERE` conditions on a table that an outer join can
+  NULL-extend are evaluated after the join (never pushed into its scan), so the
+  anti-join `a LEFT JOIN b ON ... WHERE b.cN IS NULL` returns the rows of `a` with no match
+- not supported: `CROSS` / `NATURAL` joins, `USING`, comma-separated `FROM` lists, and
+  non-equality `ON` conditions (put those in `WHERE`)
 
 Write / catalog statements:
 - `CREATE TABLE '/tmp/demo' (UINT32, STRING)` or `(c0 UINT32, c1 STRING)`;

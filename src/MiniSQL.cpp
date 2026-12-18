@@ -804,6 +804,7 @@ struct JoinSource {
     std::string name;
     std::string alias;
     Table* table = nullptr;
+    bool nullable = false;  // an outer join can NULL-extend this table's columns
     uint16_t offset = 0;  // first column of this table in the combined row
     uint16_t width = 0;
     std::vector<std::shared_ptr<WhereExpr>> pushed;  // conjuncts on this table only (local columns)
@@ -968,7 +969,19 @@ JoinPlan planJoin(Engine& engine, const ParsedQuery& query) {
 
     validateQueryShape(plan.types, q);
 
-    // Split WHERE: single-table conjuncts go to that table's scan.
+    // Tables an outer join can NULL-extend: the joined table of LEFT, everything
+    // before it for RIGHT, both sides of FULL.
+    for (size_t j = 0; j < query.joins.size(); ++j) {
+        const auto type = query.joins[j].type;
+        if (type == JoinClause::Type::Left || type == JoinClause::Type::Full) plan.sources[j + 1].nullable = true;
+        if (type == JoinClause::Type::Right || type == JoinClause::Type::Full)
+            for (size_t s = 0; s <= j; ++s) plan.sources[s].nullable = true;
+    }
+
+    // Split WHERE: single-table conjuncts go to that table's scan, unless an outer
+    // join can NULL-extend that table (filtering its scan would turn "no partner"
+    // into a NULL-extended row instead of removing the row: WHERE b.c0 IS NULL).
+
     if (q.where) {
         std::vector<std::shared_ptr<WhereExpr>> conjuncts;
         if (q.where->kind == WhereExpr::Kind::And) conjuncts = q.where->children;
@@ -980,7 +993,8 @@ JoinPlan planJoin(Engine& engine, const ParsedQuery& query) {
                 touches[sourceOf(leaf.column.index)] = true;
                 if (leaf.kind == WhereExpr::Kind::ColumnCompare) touches[sourceOf(leaf.rhs.index)] = true;
             });
-            if (std::count(touches.begin(), touches.end(), true) != 1) {
+            if (std::count(touches.begin(), touches.end(), true) != 1 ||
+                plan.sources[std::find(touches.begin(), touches.end(), true) - touches.begin()].nullable) {
                 rest.push_back(c);
                 continue;
             }
@@ -1130,22 +1144,49 @@ MiniSQLResult executeJoinSelect(Engine& engine, const ParsedQuery& query) {
         for (uint32_t i = 0; i < build.size(); ++i)
             if (encodeJoinKey(build[i], rightCols, key)) table[key].push_back(i);
 
+        const auto type = query.joins[j].type;
+        const bool keepLeft = type == JoinClause::Type::Left || type == JoinClause::Type::Full;
+        const bool keepRight = type == JoinClause::Type::Right || type == JoinClause::Type::Full;
+        std::vector<bool> buildMatched(keepRight ? build.size() : 0, false);
         std::vector<std::vector<ColValue>> joined;
         for (auto& left : rows) {
-            if (!encodeJoinKey(left, leftCols, key)) continue;
-            auto it = table.find(key);
-            if (it == table.end()) continue;
-            for (uint32_t i : it->second) {
+            bool matched = false;
+            if (encodeJoinKey(left, leftCols, key)) {
+                auto it = table.find(key);
+                if (it != table.end()) {
+                    matched = true;
+                    for (uint32_t i : it->second) {
+                        std::vector<ColValue> out = left;
+                        for (uint16_t c = 0; c < src.width; ++c)
+                            if (src.needed[c]) out[src.offset + c] = build[i][c];
+                        joined.push_back(std::move(out));
+                        if (keepRight) buildMatched[i] = true;
+                    }
+                }
+            }
+            if (!matched && keepLeft) {  // no partner: the joined table's columns are NULL
                 std::vector<ColValue> out = left;
+                for (uint16_t c = 0; c < src.width; ++c)
+                    out[src.offset + c] = ColValue::Null(plan.types[src.offset + c]);
+                joined.push_back(std::move(out));
+            }
+        }
+        if (keepRight) {  // joined-table rows nothing matched: every earlier column is NULL
+            for (uint32_t i = 0; i < build.size(); ++i) {
+                if (buildMatched[i]) continue;
+                std::vector<ColValue> out(width);
+                for (uint16_t c = 0; c < src.offset; ++c) out[c] = ColValue::Null(plan.types[c]);
                 for (uint16_t c = 0; c < src.width; ++c)
                     if (src.needed[c]) out[src.offset + c] = build[i][c];
                 joined.push_back(std::move(out));
             }
         }
         if (g_trace) {
+            static const char* const kTypeName[] = {"", "LEFT ", "RIGHT ", "FULL "};
             std::string on;
             for (const auto& [l, r] : query.joins[j].on) on += (on.empty() ? "" : " AND ") + l.text + " = " + r.text;
-            trace("Join: CPU hash join ON " + on + " (build " + std::to_string(build.size()) + " rows of '" +
+            trace(std::string("Join: CPU hash ") + kTypeName[static_cast<int>(type)] + "join ON " + on + " (build " +
+                  std::to_string(build.size()) + " rows of '" +
                   src.name + "', probe " + std::to_string(rows.size()) + ") -> " + std::to_string(joined.size()) +
                   " rows in " + fmtMs(msSince(start)));
         }

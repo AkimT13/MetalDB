@@ -101,8 +101,10 @@ struct OrderKey {
     SelectItem item;      // the expression ordered by (when position == 0)
 };
 
-// [INNER] JOIN <table> [[AS] alias] ON l = r [AND l = r]*
+// [INNER | LEFT | RIGHT | FULL [OUTER]] JOIN <table> [[AS] alias] ON l = r [AND l = r]*
 struct JoinClause {
+    enum class Type { Inner, Left, Right, Full };
+    Type type = Type::Inner;
     std::string tableName;
     std::string alias;  // defaults to the table name
     std::vector<std::pair<ColumnRef, ColumnRef>> on;

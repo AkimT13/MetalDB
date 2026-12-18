@@ -118,6 +118,9 @@ def run_psycopg3(port):
         check(False, "psycopg3 NOT NULL violation should raise")
     except psycopg.Error as ex:
         check(ex.sqlstate == "23502", "psycopg3 not_null_violation SQLSTATE")
+    cur.execute("SELECT p.c0, o.c1 FROM people p LEFT JOIN pets o ON p.c0 = o.c0 WHERE p.c0 BETWEEN %s AND %s "
+                "ORDER BY p.c0, o.c1", (2, 3))
+    check(cur.fetchall() == [(2, "kit"), (2, "tom"), (3, None)], "psycopg3 LEFT JOIN NULLs")
     cur.execute("UPDATE maybe SET c1 = %s WHERE c0 = %s", (None, 3))
     cur.execute("SELECT count(c1) FROM maybe")
     check(cur.fetchone() == (1,), "psycopg3 UPDATE to NULL parameter")

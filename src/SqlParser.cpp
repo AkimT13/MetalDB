@@ -342,15 +342,23 @@ private:
     // { [INNER] JOIN <table> [[AS] alias] ON a.cN = b.cM [AND ...] }*
     void parseJoins(ParsedQuery& query) {
         while (true) {
-            if (isKeyword("LEFT") || isKeyword("RIGHT") || isKeyword("FULL") || isKeyword("CROSS") ||
-                isKeyword("NATURAL"))
-                throw std::invalid_argument("only INNER JOIN ... ON is supported (MetalDB has no NULLs for outer joins)");
+            if (isKeyword("CROSS") || isKeyword("NATURAL"))
+                throw std::invalid_argument("CROSS / NATURAL joins are not supported; use JOIN ... ON");
             if (peek().kind == TokenKind::Comma)
                 throw std::invalid_argument("comma-separated FROM lists are not supported; use JOIN ... ON");
-            if (matchKeyword("INNER")) expectKeyword("JOIN");
-            else if (!matchKeyword("JOIN")) return;
-
             JoinClause join;
+            if (matchKeyword("INNER")) {
+                expectKeyword("JOIN");
+            } else if (isKeyword("LEFT") || isKeyword("RIGHT") || isKeyword("FULL")) {
+                join.type = matchKeyword("LEFT") ? JoinClause::Type::Left
+                            : matchKeyword("RIGHT") ? JoinClause::Type::Right
+                                                    : (++pos_, JoinClause::Type::Full);
+                (void)matchKeyword("OUTER");
+                expectKeyword("JOIN");
+            } else if (!matchKeyword("JOIN")) {
+                return;
+            }
+
             join.tableName = expectTablePath();
             join.alias = parseAlias(join.tableName);
             if (isKeyword("USING")) throw std::invalid_argument("JOIN ... USING is not supported; use ON");
