@@ -6,6 +6,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "SqlAst.hpp"
 #include "ValueTypes.hpp"
 
 class Engine;
@@ -44,13 +45,13 @@ struct MiniSQLResult {
 // (BEGIN / COMMIT / ROLLBACK) needs a Session (Session.hpp) and is rejected here.
 // `params` binds $1..$n placeholders (text values, typed by the column they meet).
 MiniSQLResult executeMiniSQL(Engine& engine, const std::string& sql,
-                             const std::vector<std::string>* params = nullptr);
+                             const sql::Params* params = nullptr);
 
 // Result shape (headers + types, no rows) without executing the statement. Row-
 // less statements (INSERT / UPDATE / DELETE / CREATE TABLE / COPY / transaction
 // control) describe as no columns. Unbound placeholders are treated as unknown values.
 MiniSQLResult describeMiniSQL(Engine& engine, const std::string& sql,
-                              const std::vector<std::string>* params = nullptr);
+                              const sql::Params* params = nullptr);
 
 // ── Transaction plumbing (used by Session) ───────────────────────────────────
 

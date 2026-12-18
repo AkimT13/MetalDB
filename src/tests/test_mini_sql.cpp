@@ -34,7 +34,7 @@ void assertThrows(const std::string& sql, Engine& engine) {
     assert(threw);
 }
 
-void assertThrowsWith(Engine& engine, const std::string& sql, const std::vector<std::string>* params) {
+void assertThrowsWith(Engine& engine, const std::string& sql, const sql::Params* params) {
     bool threw = false;
     try {
         (void)executeMiniSQL(engine, sql, params);
@@ -372,16 +372,16 @@ int main() {
     // Bound parameters ($n), identifier table names, describeMiniSQL
     {
         Engine e;
-        const std::vector<std::string> p1 = {"2", "alice"};
+        const sql::Params p1 = {"2", "alice"};
         auto r = executeMiniSQL(e, "SELECT c0, c1 FROM '/tmp/sql_main' WHERE c0 >= $1 AND c2 = $2", &p1);
         assert((r.rows == std::vector<std::vector<std::string>>{{"2", "30"}}));
-        const std::vector<std::string> p2 = {"1"};
+        const sql::Params p2 = {"1"};
         r = executeMiniSQL(e, "SELECT c2 FROM '/tmp/sql_main' ORDER BY c0 LIMIT $1", &p2);
         assert((r.rows == std::vector<std::vector<std::string>>{{"alice"}}));
         // A numeric-looking parameter compared with a STRING column stays a string.
-        const std::vector<std::string> p3 = {"123"};
+        const sql::Params p3 = {"123"};
         assert(executeMiniSQL(e, "SELECT c0 FROM '/tmp/sql_main' WHERE c2 = $1", &p3).rows.empty());
-        const std::vector<std::string> bad = {"abc"};
+        const sql::Params bad = {"abc"};
         assertThrowsWith(e, "SELECT c0 FROM '/tmp/sql_main' WHERE c0 = $1", &bad);             // not numeric
         assertThrowsWith(e, "SELECT c0 FROM '/tmp/sql_main' WHERE c0 = $2", &p2);              // missing $2
         assertThrows("SELECT c0 FROM '/tmp/sql_main' WHERE c0 = $1", e);                       // unbound

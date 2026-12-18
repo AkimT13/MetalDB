@@ -14,10 +14,12 @@ std::string formatMiniSQLResult(const MiniSQLResult& result) {
         out += result.headers[i];
     }
     out += '\n';
-    for (const auto& row : result.rows) {
+    // NULL cells print as NULL (an empty cell is the empty string).
+    for (size_t r = 0; r < result.rows.size(); ++r) {
+        const auto& row = result.rows[r];
         for (size_t i = 0; i < row.size(); ++i) {
             if (i) out += '\t';
-            out += row[i];
+            out += result.isNull(r, i) ? std::string("NULL") : row[i];
         }
         out += '\n';
     }

@@ -35,9 +35,12 @@ Python notes:
 - Wrapper-side validation raises `ValueError` for Python argument mistakes and `MdbError` for engine/C API failures.
 - SQL from C: `mdb_query(engine, sql)` → `MdbQueryResult*` (`mdb_result_column_count`,
   `mdb_result_row_count`, `mdb_result_column_name`, `mdb_result_column_type`,
-  `mdb_result_value`, `mdb_free_result`); exact sums via `mdb_sum64`
+  `mdb_result_value`, `mdb_result_is_null`, `mdb_free_result`); exact sums via `mdb_sum64`.
+  `mdb_result_value` returns `""` for a NULL cell, so check `mdb_result_is_null`. For
+  `mdb_insert` / `mdb_fetch_row`, an `MdbValue` whose `type` is `MDB_NULL` is SQL NULL.
 - SQL from Python: `Engine.query(sql)` returns a `QueryResult` with `.columns`,
-  `.types`, and `.rows` (tuples of int / float / str); `Engine.sum()` is exact 64-bit
+  `.types`, and `.rows` (tuples of int / float / str, `None` for NULL); `Engine.insert`
+  accepts `None` and `Engine.fetch_row` returns it; `Engine.sum()` is exact 64-bit
 - On Linux the portable build produces `src/build-cpu/libmdb.so`, which `mdb.py` loads
 - Both C and Python now expose explicit table flush:
   - C: `mdb_flush`
@@ -86,10 +89,12 @@ conn.commit()
   `current_schema()`, `current_user`, `SHOW <setting>`; `pg_type` lookups. Tables are
   discovered from the `.mdb` files under `--data-dir` (or the working directory), including
   subdirectories (`sales/orders`). Columns report Postgres types (`bigint`, `real`,
-  `double precision`, `text`) and `NOT NULL`. Other catalog queries return correctly shaped
+  `double precision`, `text`) and nullability. Other catalog queries return correctly shaped
   empty results, so tools degrade gracefully instead of failing. Names starting with `pg_`
   are reserved for the catalog.
-- not supported: `COPY ... STDIN/STDOUT`, TLS, SCRAM / MD5 auth, NULL parameters
+- NULL cells are sent as SQL NULL (length -1) in text and binary results, and NULL
+  parameter values (length -1 in Bind) bind SQL NULL
+- not supported: `COPY ... STDIN/STDOUT`, TLS, SCRAM / MD5 auth
 
 Verified against `psql` 16 (including `\bind`), psycopg 3.3 (server-side binding, binary
 results, prepared statements, named cursors), and psycopg2 2.9 — see
@@ -206,6 +211,8 @@ Write / catalog statements:
   fields, `""` escapes, embedded newlines, LF or CRLF). The whole file is parsed and
   validated first and inserted as one WAL transaction, then checkpointed; any bad
   record rejects the import with its record number and leaves the table unchanged.
+  As in PostgreSQL's CSV format, an unquoted empty field is NULL and a quoted `""` is
+  the empty string; export writes NULL as an empty field and the empty string as `""`.
 - `COPY '/tmp/demo' TO '/path/out.csv' [WITH HEADER]` and
   `COPY (SELECT ...) TO '/path/out.csv'` — CSV export, written to a temp file and
   renamed into place; floats are written as shortest round-trip decimals, so export →
@@ -253,7 +260,7 @@ Important limits:
 - in aggregate / GROUP BY queries, `ORDER BY` keys must appear in the `SELECT` list
 - no `HAVING` yet
 
-Output is tab-separated with a header row.
+Output is tab-separated with a header row; NULL cells print as `NULL`.
 
 REPL notes:
 - statements are executed when terminated by `;`

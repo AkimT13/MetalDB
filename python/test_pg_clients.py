@@ -100,6 +100,20 @@ def run_psycopg3(port):
     except psycopg.Error as ex:
         check(ex.sqlstate == "42702", "psycopg3 ambiguous column SQLSTATE")
 
+    # NULLs: bound None parameters, NULL results in text and binary format.
+    cur.execute("CREATE TABLE maybe (UINT32, STRING, DOUBLE)")
+    cur.executemany("INSERT INTO maybe VALUES (%s, %s, %s)", [(1, None, 2.5), (None, "x", None), (3, "", None)])
+    cur.execute("SELECT c0, c1, c2 FROM maybe ORDER BY c0")
+    check(cur.fetchall() == [(1, None, 2.5), (3, "", None), (None, "x", None)], "psycopg3 NULL results")
+    cur.execute("SELECT count(*) FROM maybe WHERE c1 IS NULL OR c2 = %s", (None,))
+    check(cur.fetchone() == (1,), "psycopg3 = NULL parameter matches nothing")
+    bcur = conn.cursor(binary=True)
+    bcur.execute("SELECT c0, c2, sum(c2) FROM maybe WHERE c0 IS NULL OR c0 = %s GROUP BY c0, c2 ORDER BY c0", (3,))
+    check(bcur.fetchall() == [(3, None, None), (None, None, None)], "psycopg3 binary NULLs")
+    cur.execute("UPDATE maybe SET c1 = %s WHERE c0 = %s", (None, 3))
+    cur.execute("SELECT count(c1) FROM maybe")
+    check(cur.fetchone() == (1,), "psycopg3 UPDATE to NULL parameter")
+
     try:
         cur.execute("SELECT * FROM missing WHERE c0 = %s", (1,))
         check(False, "psycopg3 missing table should raise")
@@ -119,6 +133,10 @@ def run_psycopg2(port):
     cur = conn.cursor()
     cur.execute("SELECT count(*), sum(c0) FROM people WHERE c1 != %s", ("O'Hara",))
     check(cur.fetchone() == (50, 1275), "psycopg2 aggregate")
+    cur.execute("CREATE TABLE maybe2 (UINT32, STRING)")
+    cur.execute("INSERT INTO maybe2 VALUES (%s, %s), (%s, %s)", (None, "x", 2, None))
+    cur.execute("SELECT c0, c1 FROM maybe2 ORDER BY c0")
+    check(cur.fetchall() == [(2, None), (None, "x")], "psycopg2 NULL parameters and results")
     conn.commit()
 
     # psycopg2 runs every statement inside BEGIN (autocommit off): real transactions now.

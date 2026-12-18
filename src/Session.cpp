@@ -86,7 +86,7 @@ void Session::commit() {
     endTransaction();
 }
 
-MiniSQLResult Session::execute(const std::string& sqlText, const std::vector<std::string>* params) {
+MiniSQLResult Session::execute(const std::string& sqlText, const sql::Params* params) {
     ParsedStatement stmt;
     try {
         stmt = sql::parse(sqlText, params);
@@ -146,12 +146,12 @@ MiniSQLResult Session::execute(const std::string& sqlText, const std::vector<std
     }
 }
 
-MiniSQLResult Session::describe(const std::string& sqlText, const std::vector<std::string>* params) {
+MiniSQLResult Session::describe(const std::string& sqlText, const sql::Params* params) {
     return describeMiniSQL(engine_, sqlText, params);
 }
 
 // Autocommit execution without a caller-owned session.
-MiniSQLResult executeMiniSQL(Engine& engine, const std::string& sqlText, const std::vector<std::string>* params) {
+MiniSQLResult executeMiniSQL(Engine& engine, const std::string& sqlText, const sql::Params* params) {
     Session session(engine);
     const ParsedStatement stmt = sql::parse(sqlText, params);
     if (stmt.isTransactionControl())

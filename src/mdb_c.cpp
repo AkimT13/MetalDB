@@ -76,11 +76,15 @@ static void requireMatchingRowWidth(const Table& table, uint32_t numCols) {
 
 // ── Internal helpers ───────────────────────────────────────────────────────────
 
-static std::vector<ColValue> toColValues(const MdbValue* values, uint32_t n) {
+static std::vector<ColValue> toColValues(const MdbValue* values, uint32_t n, const std::vector<ColType>& schema) {
     std::vector<ColValue> out;
     out.reserve(n);
     for (uint32_t i = 0; i < n; i++) {
         const MdbValue& mv = values[i];
+        if (mv.type == MDB_NULL) {
+            out.push_back(ColValue::Null(i < schema.size() ? schema[i] : ColType::UINT32));
+            continue;
+        }
         switch (mv.type) {
             case MDB_UINT32: out.emplace_back(mv.u32); break;
             case MDB_INT64:  out.emplace_back(mv.i64); break;
@@ -167,7 +171,7 @@ int mdb_insert(MdbEngine* e, const char* table,
     try {
         Table& t = requireExistingTable(e, table);
         requireMatchingRowWidth(t, num_cols);
-        auto row = toColValues(values, num_cols);
+        auto row = toColValues(values, num_cols, t.columnTypes());
         uint32_t rid = t.insertTypedRow(row);
         if (out_row_id) *out_row_id = rid;
         clearLastError(e);
@@ -214,7 +218,7 @@ int mdb_fetch_row(MdbEngine* e, const char* table, uint32_t row_id,
         e->strScratch.clear();
         std::vector<size_t> strOffset(num_cols, static_cast<size_t>(-1));
         for (uint32_t i = 0; i < num_cols; i++) {
-            if (row[i] && row[i]->type == ColType::STRING) {
+            if (row[i] && !row[i]->null && row[i]->type == ColType::STRING) {
                 strOffset[i] = e->strScratch.size();
                 e->strScratch += row[i]->str;
                 e->strScratch += '\0';
@@ -227,6 +231,12 @@ int mdb_fetch_row(MdbEngine* e, const char* table, uint32_t row_id,
             if (!row[i]) return MDB_ERR;  // slot was deleted
             const ColValue& cv = *row[i];
             MdbValue& mv = out_values[i];
+            if (cv.null) {
+                mv.type = MDB_NULL;
+                mv.i64 = 0;
+                mv.str = nullptr;
+                continue;
+            }
             mv.type = static_cast<MdbColType>(static_cast<int>(cv.type));
             mv.i64  = 0;        // zero the widest union member first
             mv.str  = nullptr;
@@ -376,6 +386,10 @@ int mdb_result_column_type(const MdbQueryResult* r, uint32_t col) {
 const char* mdb_result_value(const MdbQueryResult* r, uint64_t row, uint32_t col) {
     if (!r || row >= r->result.rows.size() || col >= r->result.rows[row].size()) return nullptr;
     return r->result.rows[row][col].c_str();
+}
+
+int mdb_result_is_null(const MdbQueryResult* r, uint64_t row, uint32_t col) {
+    return r && r->result.isNull(static_cast<size_t>(row), col) ? 1 : 0;
 }
 
 void mdb_free_result(MdbQueryResult* r) { delete r; }

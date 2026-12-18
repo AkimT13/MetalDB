@@ -1338,6 +1338,10 @@ MiniSQLResult executeCopyFrom(Engine& engine, const ParsedStatement& stmt) {
         row.reserve(fields.size());
         for (size_t c = 0; c < fields.size(); ++c) {
             const ColType type = table.columnFile(static_cast<uint16_t>(c)).colType();
+            if (fields[c].empty() && !quoted[c]) {  // unquoted empty field: NULL (PostgreSQL CSV)
+                row.push_back(ColValue::Null(type));
+                continue;
+            }
             Token tok{type == ColType::STRING ? TokenKind::String : TokenKind::Number, std::move(fields[c])};
             try {
                 row.push_back(coerceLiteral(tok, type, c));
@@ -1375,7 +1379,9 @@ MiniSQLResult executeCopyTo(Engine& engine, const ParsedStatement& stmt) {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) throw std::invalid_argument("cannot open '" + stmt.copyFile + "' for writing");
         if (stmt.copyHeader) csv::writeRecord(out, data.headers);
-        for (const auto& row : data.rows) csv::writeRecord(out, row);
+        static const std::vector<bool> kNoNulls;
+        for (size_t r = 0; r < data.rows.size(); ++r)
+            csv::writeRecord(out, data.rows[r], r < data.nulls.size() ? &data.nulls[r] : &kNoNulls);
         out.flush();
         if (!out) throw std::runtime_error("write to '" + tmp + "' failed");
     }
@@ -1444,10 +1450,10 @@ MiniSQLResult executeExplain(Engine& engine, const ParsedStatement& stmt) {
 } // namespace
 
 MiniSQLResult describeMiniSQL(Engine& engine, const std::string& sqlText,
-                              const std::vector<std::string>* params) {
-    std::vector<std::string> dummy;
+                              const sql::Params* params) {
+    sql::Params dummy;
     if (!params) {
-        dummy.assign(sql::countParams(sqlText), "0");
+        dummy.assign(sql::countParams(sqlText), std::string("0"));
         params = &dummy;
     }
     const ParsedStatement stmt = sql::parse(sqlText, params);

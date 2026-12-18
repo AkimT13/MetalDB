@@ -295,6 +295,23 @@ def test_sql_query():
         except MdbError:
             pass
 
+def test_nulls():
+    import os as _os
+    for ext in (".mdb", ".mdb.idx", ".mdb.wal", ".mdb.1.str"):
+        try:
+            _os.remove("/tmp/py_null" + ext)
+        except FileNotFoundError:
+            pass
+    with Engine() as e:
+        e.create_table("/tmp/py_null", [UINT32, STRING])
+        rid = e.insert("/tmp/py_null", [5, None])
+        check_eq(e.fetch_row("/tmp/py_null", rid), [5, None])
+        e.query("INSERT INTO '/tmp/py_null' VALUES (NULL, '')")
+        check_eq(e.query("SELECT c0, c1 FROM '/tmp/py_null' ORDER BY c0").rows, [(5, None), (None, "")])
+        check_eq(e.query("SELECT count(c0), sum(c0), min(c1) FROM '/tmp/py_null' WHERE c1 IS NULL").rows,
+                 [(1, 5, None)])
+
+
 def test_transactions():
     import os as _os
     for ext in (".mdb", ".mdb.idx", ".mdb.wal"):
@@ -356,6 +373,7 @@ if __name__ == "__main__":
     test_schema_not_registered()
     test_sql_query()
     test_transactions()
+    test_nulls()
     test_sum64()
 
     if _failed:

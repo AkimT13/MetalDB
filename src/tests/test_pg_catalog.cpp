@@ -89,7 +89,7 @@ int main() {
         assert(r.rows[1][0] == "c1" && r.rows[1][1] == "text");
         assert(r.rows[2][0] == "c2" && r.rows[2][1] == "double precision");
         assert(r.rows[0][2] == N);   // no default
-        assert(r.rows[0][3] == "t"); // NOT NULL (MetalDB has no NULLs)
+        assert(r.rows[0][3] == "f"); // columns accept NULL
         if (cmd == "\\d+ people") {
             for (size_t i = 0; i < r.headers.size(); ++i) {
                 if (r.headers[i] == "attstorage") assert(r.rows[1][i] == "x" && r.rows[0][i] == "p");
@@ -120,9 +120,9 @@ int main() {
     // information_schema
     r = ask(e, "SELECT table_name, column_name, data_type, is_nullable FROM information_schema.columns "
                "WHERE table_schema = 'public' AND table_name = 'sales/orders'");
-    assert((r.rows == Rows{{"sales/orders", "c0", "bigint", "NO"},
-                           {"sales/orders", "c1", "text", "NO"},
-                           {"sales/orders", "c2", "real", "NO"}}));
+    assert((r.rows == Rows{{"sales/orders", "c0", "bigint", "YES"},
+                           {"sales/orders", "c1", "text", "YES"},
+                           {"sales/orders", "c2", "real", "YES"}}));
     r = ask(e, "SELECT * FROM information_schema.tables");
     assert(r.rows.size() == 2 && r.headers[2] == "table_name" && r.rows[1][3] == "BASE TABLE");
     r = ask(e, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'pg_catalog'");

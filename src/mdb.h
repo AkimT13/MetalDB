@@ -38,7 +38,10 @@ typedef enum {
     MDB_INT64  = 1,
     MDB_FLOAT  = 2,
     MDB_DOUBLE = 3,
-    MDB_STRING = 4
+    MDB_STRING = 4,
+    /* Not a column type: tags an MdbValue as SQL NULL. Set it on a value passed
+     * to mdb_insert to store NULL; mdb_fetch_row reports NULL cells with it. */
+    MDB_NULL   = 5
 } MdbColType;
 
 /* ── Tagged value ─────────────────────────────────────────────────────────── */
@@ -161,7 +164,9 @@ uint32_t    mdb_result_column_count(const MdbQueryResult* r);
 uint64_t    mdb_result_row_count   (const MdbQueryResult* r);
 const char* mdb_result_column_name (const MdbQueryResult* r, uint32_t col);  /* NULL if out of range */
 int         mdb_result_column_type (const MdbQueryResult* r, uint32_t col);  /* -1 if out of range */
-const char* mdb_result_value       (const MdbQueryResult* r, uint64_t row, uint32_t col); /* NULL if out of range */
+const char* mdb_result_value       (const MdbQueryResult* r, uint64_t row, uint32_t col); /* NULL if out of range; "" for SQL NULL */
+/* 1 if the cell is SQL NULL (mdb_result_value then returns ""), 0 otherwise or out of range. */
+int         mdb_result_is_null     (const MdbQueryResult* r, uint64_t row, uint32_t col);
 
 /* ── Free ─────────────────────────────────────────────────────────────────── */
 /* All free functions are safe to call with NULL. */

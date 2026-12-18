@@ -53,6 +53,7 @@ INT64  = 1
 FLOAT  = 2
 DOUBLE = 3
 STRING = 4
+NULL   = 5   # MdbValue tag for SQL NULL (not a column type)
 
 _VALID_COL_TYPES = {UINT32, INT64, FLOAT, DOUBLE, STRING}
 
@@ -207,6 +208,8 @@ _lib.mdb_result_column_type.restype  = ctypes.c_int
 _lib.mdb_result_column_type.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
 _lib.mdb_result_value.restype  = ctypes.c_char_p
 _lib.mdb_result_value.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32]
+_lib.mdb_result_is_null.restype  = ctypes.c_int
+_lib.mdb_result_is_null.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32]
 _lib.mdb_free_result.restype  = None
 _lib.mdb_free_result.argtypes = [ctypes.c_void_p]
 
@@ -386,6 +389,10 @@ def _make_value_array(values: list, schema: List[int]):
     arr = (_MdbValue * n)()
     str_refs: List[bytes] = []
     for i, (v, t) in enumerate(zip(values, schema)):
+        if v is None:  # SQL NULL
+            arr[i].type = NULL
+            arr[i].str  = None
+            continue
         _validate_value_for_type(v, t, i)
         arr[i].type = t
         arr[i].str  = None
@@ -407,6 +414,7 @@ def _make_value_array(values: list, schema: List[int]):
 
 def _mdb_value_to_py(mv: _MdbValue):
     t = mv.type
+    if t == NULL:   return None
     if t == UINT32: return mv._val.u32
     if t == INT64:  return mv._val.i64
     if t == FLOAT:  return mv._val.f32
@@ -701,7 +709,8 @@ class Engine:
             rows = []
             for r in range(nrows):
                 rows.append(tuple(
-                    _convert_cell(_lib.mdb_result_value(res, r, c).decode("utf-8"), types[c])
+                    None if _lib.mdb_result_is_null(res, r, c)
+                    else _convert_cell(_lib.mdb_result_value(res, r, c).decode("utf-8"), types[c])
                     for c in range(ncols)))
             return QueryResult(columns, types, rows)
         finally:

@@ -16,7 +16,10 @@ namespace csv {
 bool readRecord(std::istream& in, std::vector<std::string>& fields, std::vector<bool>* quoted = nullptr);
 
 // Writes one record terminated by '\n', quoting fields that contain a comma,
-// quote, CR, or LF, or that have leading/trailing spaces.
-void writeRecord(std::ostream& out, const std::vector<std::string>& fields);
+// quote, CR, or LF, or that have leading/trailing spaces. With `nulls`, follows
+// PostgreSQL's CSV convention: a NULL field is written empty and unquoted, and a
+// non-NULL empty string as "" so the two stay distinguishable.
+void writeRecord(std::ostream& out, const std::vector<std::string>& fields,
+                 const std::vector<bool>* nulls = nullptr);
 
 }  // namespace csv

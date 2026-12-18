@@ -688,6 +688,18 @@ Coverage: `test_sql_nulls`, including 300 random predicate trees over NULL-heavy
 checked against an independent three-valued reference (on the CPU and the forced GPU scan
 path); reverting NOT to two-valued logic makes it fail.
 
+**Clients (done).** Bound parameters are now `sql::Params` (`std::optional<std::string>`
+values), so pgwire Bind with length -1 binds NULL; DataRows send NULL cells as length -1 in
+text and binary format (cursors and row-limited Execute keep the NULL marks). The CLI,
+REPL and line server print `NULL`. C API: `MDB_NULL` tags an `MdbValue` as NULL for
+`mdb_insert` / `mdb_fetch_row` (no struct layout change), and `mdb_result_is_null`. Python:
+`None` in `insert`, `fetch_row` and `query` results. CSV `COPY` follows PostgreSQL: an
+unquoted empty field is NULL, `""` is the empty string, and export writes them that way
+(so an empty string now exports as `""`). The catalog reports columns as nullable.
+Coverage: psycopg 3 (NULL params, text and binary NULL results, `UPDATE ... = NULL`) and
+psycopg2, `test_c_api`, `python/test_mdb.py`, `test_copy`, `test_sql_nulls` (text output,
+NULL `$n`).
+
 ---
 
 ## Known Issues / Next Work

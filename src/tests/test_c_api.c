@@ -522,6 +522,39 @@ static void test_sql_query(void) {
     printf("PASS test_sql_query\n");
 }
 
+static void test_nulls(void) {
+    MdbEngine* e = mdb_open();
+    CHECK(e != NULL);
+    remove("/tmp/c_null.mdb"); remove("/tmp/c_null.mdb.idx"); remove("/tmp/c_null.mdb.wal"); remove("/tmp/c_null.mdb.1.str");
+    MdbColType types[] = { MDB_UINT32, MDB_STRING };
+    CHECK(mdb_create_table(e, "/tmp/c_null", types, 2) == MDB_OK);
+
+    /* MDB_NULL on an input value stores NULL; fetch reports it the same way. */
+    MdbValue row[2];
+    row[0] = uint32_val(7);
+    row[1].type = MDB_NULL;
+    row[1].str = NULL;
+    uint32_t rid = 99;
+    CHECK(mdb_insert(e, "/tmp/c_null", row, 2, &rid) == MDB_OK);
+    MdbValue out[2];
+    CHECK(mdb_fetch_row(e, "/tmp/c_null", rid, out, 2) == MDB_OK);
+    CHECK(out[0].type == MDB_UINT32 && out[0].u32 == 7);
+    CHECK(out[1].type == MDB_NULL && out[1].str == NULL);
+
+    MdbQueryResult* r = mdb_query(e, "INSERT INTO '/tmp/c_null' VALUES (NULL, '')");
+    CHECK(r != NULL);
+    mdb_free_result(r);
+    r = mdb_query(e, "SELECT c0, c1 FROM '/tmp/c_null' ORDER BY c0");
+    CHECK(r != NULL && mdb_result_row_count(r) == 2);
+    CHECK(!mdb_result_is_null(r, 0, 0) && mdb_result_is_null(r, 0, 1));  /* 7, NULL */
+    CHECK(strcmp(mdb_result_value(r, 0, 1), "") == 0);
+    CHECK(mdb_result_is_null(r, 1, 0) && !mdb_result_is_null(r, 1, 1));  /* NULL, '' */
+    CHECK(mdb_result_is_null(r, 9, 0) == 0 && mdb_result_is_null(NULL, 0, 0) == 0);
+    mdb_free_result(r);
+    mdb_close(e);
+    printf("PASS test_nulls\n");
+}
+
 /* ── main ─────────────────────────────────────────────────────────────────── */
 
 int main(void) {
@@ -543,6 +576,7 @@ int main(void) {
     test_free_null();
     test_persist_reopen();
     test_sql_query();
+    test_nulls();
 
     if (g_failed) {
         fprintf(stderr, "\n%d test(s) FAILED\n", g_failed);

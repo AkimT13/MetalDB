@@ -37,8 +37,8 @@ public:
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 
-    MiniSQLResult execute(const std::string& sql, const std::vector<std::string>* params = nullptr);
-    MiniSQLResult describe(const std::string& sql, const std::vector<std::string>* params = nullptr);
+    MiniSQLResult execute(const std::string& sql, const sql::Params* params = nullptr);
+    MiniSQLResult describe(const std::string& sql, const sql::Params* params = nullptr);
 
     Status status() const { return status_; }
     void rollback();

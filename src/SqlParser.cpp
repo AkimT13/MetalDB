@@ -783,7 +783,7 @@ std::vector<Token> tokenize(const std::string& input) {
     return Tokenizer(input).run();
 }
 
-ParsedStatement parse(const std::string& input, const std::vector<std::string>* params) {
+ParsedStatement parse(const std::string& input, const Params* params) {
     auto tokens = tokenize(input);
     for (auto& tok : tokens) {
         if (tok.kind != TokenKind::Param) continue;
@@ -794,7 +794,8 @@ ParsedStatement parse(const std::string& input, const std::vector<std::string>* 
                                         "); bind values through a prepared statement");
         if (idx > params->size())
             throw std::invalid_argument("no value supplied for parameter $" + tok.text);
-        tok = {TokenKind::Untyped, (*params)[idx - 1]};
+        const auto& value = (*params)[idx - 1];
+        tok = value ? Token{TokenKind::Untyped, *value} : Token{TokenKind::Null, "NULL"};
     }
     return Parser(tokens).parse();
 }

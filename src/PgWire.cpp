@@ -180,19 +180,16 @@ std::string binaryCell(const std::string& text, ColType t) {
     return text;
 }
 
-std::string dataRow(const std::vector<std::string>& cells, const std::vector<ColType>& types = {},
-                    const std::vector<int16_t>& formats = {}) {
+// Row `r` of `result` as a DataRow; NULL cells are sent as length -1.
+std::string dataRow(const MiniSQLResult& result, size_t r, const std::vector<int16_t>& formats = {}) {
+    const auto& cells = result.rows[r];
+    const auto& types = result.types;
     Msg m('D');
     m.i16(static_cast<int16_t>(cells.size()));
     for (size_t i = 0; i < cells.size(); ++i) {
         std::string v = cells[i];
-        // Empty aggregate results (MIN over no rows) are SQL NULL.
         const ColType t = i < types.size() ? types[i] : ColType::STRING;
-        if (v.empty() && t != ColType::STRING) {
-            m.i32(-1);
-            continue;
-        }
-        if (v == pgcat::kNull) {
+        if (result.isNull(r, i) || v == pgcat::kNull) {
             m.i32(-1);
             continue;
         }
@@ -350,7 +347,7 @@ struct SessionState {
 
 // Inlines bound parameters as quoted literals (catalog queries only; the SQL
 // executor binds parameters properly).
-std::string inlineParams(const std::string& sql, const std::vector<std::string>* params) {
+std::string inlineParams(const std::string& sql, const sql::Params* params) {
     if (!params || params->empty()) return sql;
     std::string out;
     for (size_t i = 0; i < sql.size(); ++i) {
@@ -359,8 +356,13 @@ std::string inlineParams(const std::string& sql, const std::vector<std::string>*
             while (j < sql.size() && std::isdigit(static_cast<unsigned char>(sql[j]))) ++j;
             const size_t idx = std::stoul(sql.substr(i + 1, j - i - 1));
             if (idx >= 1 && idx <= params->size()) {
+                if (!(*params)[idx - 1]) {
+                    out += "NULL";
+                    i = j - 1;
+                    continue;
+                }
                 out += '\'';
-                for (char ch : (*params)[idx - 1]) {
+                for (char ch : *(*params)[idx - 1]) {
                     if (ch == '\'') out += '\'';
                     out += ch;
                 }
@@ -396,10 +398,10 @@ size_t afterWord(const std::string& s, const char* word, size_t from) {
     return std::string::npos;
 }
 
-Outcome runStatement(const std::string& stmt, Engine& engine, const std::vector<std::string>* params,
+Outcome runStatement(const std::string& stmt, Engine& engine, const sql::Params* params,
                      bool describeOnly, SessionState& session);
 
-bool runCursorCommand(const std::string& stmt, Engine& engine, const std::vector<std::string>* params,
+bool runCursorCommand(const std::string& stmt, Engine& engine, const sql::Params* params,
                       bool describeOnly, SessionState& session, Outcome& out) {
     const auto w = words(stmt, 1);
     const std::string first = w.empty() ? "" : w[0];
@@ -476,13 +478,17 @@ bool runCursorCommand(const std::string& stmt, Engine& engine, const std::vector
     out.tag = "FETCH";
     out.tagCountsRows = true;
     if (describeOnly) return true;
-    out.result.rows.assign(rows.begin() + static_cast<std::ptrdiff_t>(c.pos), rows.begin() + static_cast<std::ptrdiff_t>(end));
+    for (size_t i = c.pos; i < end; ++i) {
+        std::vector<bool> nulls;
+        for (size_t col = 0; col < rows[i].size(); ++col) nulls.push_back(c.outcome.result.isNull(i, col));
+        out.result.addRow(rows[i], std::move(nulls));
+    }
     c.pos = end;
     return true;
 }
 
 // Runs (or, with describeOnly, just describes) one statement. Throws PgError.
-Outcome runStatement(const std::string& stmt, Engine& engine, const std::vector<std::string>* params,
+Outcome runStatement(const std::string& stmt, Engine& engine, const sql::Params* params,
                      bool describeOnly, SessionState& session) {
     Outcome out;
     if (runSpecial(stmt, out)) return out;
@@ -557,7 +563,7 @@ std::string handleQuery(const std::string& sql, Engine& engine, SessionState& se
             for (const auto& n : o.notices) out += notice(n);
             if (o.returnsRows) {
                 out += rowDescription(o.result.headers, o.result.types);
-                for (const auto& row : o.result.rows) out += dataRow(row, o.result.types);
+                for (size_t i = 0; i < o.result.rows.size(); ++i) out += dataRow(o.result, i);
             }
             out += commandComplete(completeTag(o, o.result.rows.size()));
         } catch (const PgError& ex) {
@@ -580,7 +586,7 @@ struct PreparedStatement {
 
 struct Portal {
     std::string sql;
-    std::vector<std::string> params;
+    sql::Params params;
     std::vector<int16_t> resultFormats;
     bool executed = false;
     bool empty = false;
@@ -759,7 +765,10 @@ private:
         portal.empty = isBlank(ps.sql);
         for (int i = 0; i < nparams; ++i) {
             const int32_t len = r.i32();
-            if (len < 0) throw PgError("0A000", "NULL parameter values are not supported (MetalDB has no NULLs)");
+            if (len < 0) {  // NULL
+                portal.params.push_back(std::nullopt);
+                continue;
+            }
             const std::string raw = r.bytes(static_cast<size_t>(len));
             const int16_t fmt = formatFor(paramFormats, static_cast<size_t>(i));
             const int32_t oid = static_cast<size_t>(i) < ps.paramOids.size() ? ps.paramOids[i] : 0;
@@ -814,7 +823,7 @@ private:
             const size_t end = maxRows > 0 ? std::min(rows.size(), c.pos + static_cast<size_t>(maxRows)) : rows.size();
             std::string out;
             const size_t start = c.pos;
-            for (; c.pos < end; ++c.pos) out += dataRow(rows[c.pos], c.outcome.result.types);
+            for (; c.pos < end; ++c.pos) out += dataRow(c.outcome.result, c.pos);
             if (c.pos < rows.size()) return out + Msg('s').str();
             return out + commandComplete("FETCH " + std::to_string(c.pos - start));
         }
@@ -831,7 +840,7 @@ private:
         if (o.returnsRows) {
             const size_t total = o.result.rows.size();
             const size_t limit = maxRows > 0 ? std::min(total, p.cursor + static_cast<size_t>(maxRows)) : total;
-            for (; p.cursor < limit; ++p.cursor) out += dataRow(o.result.rows[p.cursor], o.result.types, p.resultFormats);
+            for (; p.cursor < limit; ++p.cursor) out += dataRow(o.result, p.cursor, p.resultFormats);
             if (p.cursor < total) return out + Msg('s').str();  // PortalSuspended
             return out + commandComplete(completeTag(o, total));
         }

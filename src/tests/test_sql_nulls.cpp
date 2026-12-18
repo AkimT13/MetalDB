@@ -5,6 +5,7 @@
 // persistence.
 #include "../Engine.hpp"
 #include "../MiniSQL.hpp"
+#include "../QuerySession.hpp"
 #include "../Session.hpp"
 #include "../Table.hpp"
 
@@ -114,6 +115,13 @@ void testBasics(Engine& e) {
     expect(e, "SELECT c0 FROM t WHERE NOT (c3 < c1) ORDER BY c0", {});
     check(planHas(e, "SELECT c0 FROM t WHERE c1 IS NULL", "c1 IS NULL: row-index scan for NULL slots"),
           "EXPLAIN IS NULL access path");
+    // CLI / REPL / line-server text: NULL prints as NULL, the empty string as nothing.
+    run(e, "CREATE TABLE txt (c0 STRING)");
+    run(e, "INSERT INTO txt VALUES (NULL), ('')");
+    check(formatMiniSQLResult(run(e, "SELECT c0 FROM txt")) == "c0\nNULL\n\n", "text output of NULL");
+    // $n parameters bound to NULL.
+    const sql::Params p = {std::nullopt, std::string("b")};
+    check(executeMiniSQL(e, "SELECT c0 FROM t WHERE c1 = $1 OR c2 = $2", &p).rows == Rows({{"2"}}), "NULL parameter");
     // UPDATE ... SET NULL and back.
     run(e, "UPDATE t SET c2 = NULL WHERE c0 = 1");
     expect(e, "SELECT c2, c3 FROM t WHERE c0 = 1", {{"NULL", "1.5"}});

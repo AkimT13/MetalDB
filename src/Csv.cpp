@@ -60,12 +60,14 @@ bool readRecord(std::istream& in, std::vector<std::string>& fields, std::vector<
     return true;
 }
 
-void writeRecord(std::ostream& out, const std::vector<std::string>& fields) {
+void writeRecord(std::ostream& out, const std::vector<std::string>& fields, const std::vector<bool>* nulls) {
     for (size_t i = 0; i < fields.size(); ++i) {
         if (i) out.put(',');
+        if (nulls && i < nulls->size() && (*nulls)[i]) continue;  // NULL: empty, unquoted
         const std::string& f = fields[i];
         const bool needsQuotes = f.find_first_of(",\"\r\n") != std::string::npos ||
-                                 (!f.empty() && (f.front() == ' ' || f.back() == ' '));
+                                 (!f.empty() && (f.front() == ' ' || f.back() == ' ')) ||
+                                 (nulls && f.empty());
         if (!needsQuotes) {
             out << f;
             continue;

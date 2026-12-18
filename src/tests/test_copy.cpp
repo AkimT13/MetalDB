@@ -94,7 +94,8 @@ int main() {
     // COPY (SELECT ...) TO with ORDER BY / WHERE, no header.
     r = executeMiniSQL(e, "COPY (SELECT c3, c0 FROM '" + src + "' WHERE c0 >= 4 ORDER BY c0 DESC) TO '" + csvPath + "'");
     assert(r.rows[0][0] == "3");
-    assert(slurp(csvPath) == "\"line1\nline2\r\nline3\",6\n\"  padded  \",5\n,4\n");
+    // An empty string is written as "" (an empty unquoted field would read back as NULL).
+    assert(slurp(csvPath) == "\"line1\nline2\r\nline3\",6\n\"  padded  \",5\n\"\",4\n");
 
     // CRLF input, blank lines skipped, quoted empty string kept.
     removeTable(dst, 3);
@@ -104,6 +105,19 @@ int main() {
     assert(r.rows[0][0] == "2");
     r = executeMiniSQL(e, "SELECT c0, c3 FROM '" + dst + "' ORDER BY c0");
     assert((r.rows == Rows{{"10", ""}, {"11", "x"}}));
+
+    // NULLs (PostgreSQL CSV convention): an unquoted empty field imports as NULL, a
+    // quoted "" as the empty string; export writes NULL as an empty unquoted field.
+    writeFile(csvPath, "20,,,\"\",\n21,5,,,2\n");
+    r = executeMiniSQL(e, "COPY '" + dst + "' FROM '" + csvPath + "'");
+    assert(r.rows[0][0] == "2");
+    r = executeMiniSQL(e, "SELECT c0 FROM '" + dst + "' WHERE c1 IS NULL AND c2 IS NULL AND c3 = '' AND c4 IS NULL");
+    assert((r.rows == Rows{{"20"}}));
+    r = executeMiniSQL(e, "SELECT c0 FROM '" + dst + "' WHERE c3 IS NULL AND c1 = 5");
+    assert((r.rows == Rows{{"21"}}));
+    executeMiniSQL(e, "COPY (SELECT c0, c1, c3 FROM '" + dst + "' WHERE c0 >= 20 ORDER BY c0) TO '" + csvPath + "'");
+    assert(slurp(csvPath) == "20,,\"\"\n21,5,\n");
+    executeMiniSQL(e, "DELETE FROM '" + dst + "' WHERE c0 >= 20");
 
     // Bad files are rejected atomically: nothing from them is inserted.
     const std::vector<std::string> badFiles = {

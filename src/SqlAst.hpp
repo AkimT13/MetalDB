@@ -4,12 +4,16 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "ValueTypes.hpp"
 
 namespace sql {
+
+// Values bound to $1..$n placeholders, as text; nullopt binds SQL NULL.
+using Params = std::vector<std::optional<std::string>>;
 
 enum class TokenKind {
     Identifier,
