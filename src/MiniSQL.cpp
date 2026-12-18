@@ -1024,6 +1024,10 @@ JoinPlan planJoin(Engine& engine, const ParsedQuery& query) {
         q.where = cloneWhere(*query.where);
         forEachLeafColumn(*q.where, [&](ColumnRef& ref) { resolve(ref); });
     }
+    if (q.having) {
+        q.having = cloneWhere(*query.having);
+        forEachLeafColumn(*q.having, [&](ColumnRef& ref) { resolve(ref); });
+    }
     for (auto& key : q.groupBy) resolve(key);
     for (auto& key : q.orderBy) {
         if (key.position != 0) continue;
@@ -1133,6 +1137,7 @@ JoinPlan planJoin(Engine& engine, const ParsedQuery& query) {
     };
     for (const auto& item : q.selectItems) needExpr(selectItemExpr(item));
     for (const auto& key : plan.groupKeys) needExpr(key);
+    if (q.having) forEachLeafColumn(*q.having, [&](ColumnRef& ref) { need(ref.index); });
     for (const auto& key : q.orderBy)
         if (key.position == 0 && !(key.item.kind == SelectItem::Kind::Expr && key.item.expr->kind == Expr::Kind::Name))
             needExpr(selectItemExpr(key.item));

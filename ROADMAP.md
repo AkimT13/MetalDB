@@ -69,7 +69,9 @@ v2 adds `CREATE TABLE`, `INSERT`, `DELETE`, `DESCRIBE`, `<`/`<=`/`>`/`>=`, `ORDE
 `LIMIT`/`OFFSET`. v3 adds boolean WHERE trees (AND/OR/NOT, parens, `!=`, IN) on all types, and `UPDATE`.
 v4 adds inner joins (`JOIN ... ON`, aliases, multi-way, WHERE pushdown) and column-to-column
 comparisons. v5 adds NULLs (three-valued logic, `IS NULL`, `NOT NULL` constraints) and
-LEFT / RIGHT / FULL outer joins. Still missing: arithmetic expressions, subqueries.
+LEFT / RIGHT / FULL outer joins. v6 adds arithmetic expressions and functions everywhere
+(SELECT, WHERE, GROUP BY, ORDER BY, UPDATE SET), aliases, and HAVING. Still missing: subqueries,
+CASE, LIKE.
 
 ### Networking / Server Mode  [DONE: line protocol + Postgres wire (simple query)]
 `mdb serve <port>` now exposes the mini-SQL executor over a simple loopback TCP server:

@@ -287,6 +287,10 @@ Parameters and names:
 - tables can be written as `'path'`, `name`, `"name"`, or `public.name`
 - `ORDER BY` accepts output aliases, positions, and expressions, including columns,
   expressions, and aggregates that are not selected
+- optional `HAVING` predicate over groups, after `GROUP BY` (or alone, treating the whole
+  input as one group): the `WHERE` grammar, where aggregates are allowed and plain columns
+  must be group keys (`HAVING COUNT(*) > 1 AND SUM(c2) / COUNT(*) < 5`); aggregates in
+  `HAVING` need not be selected; three-valued logic as in `WHERE`
 - `GROUP BY` accepts expressions, output positions (`GROUP BY 1`), and output aliases;
   select items in a grouped query may be any expression of the group keys and aggregates
   (`SELECT (c0 % 2) * 10, COUNT(*) ... GROUP BY c0 % 2`)
@@ -298,7 +302,6 @@ Important limits:
 - table references are paths (relative to `--data-dir` in server mode), not catalog objects
 - columns are synthetic identifiers `c0`, `c1`, ...
 - subqueries and CTEs are not supported
-- no `HAVING` yet
 
 Output is tab-separated with a header row; NULL cells print as `NULL`.
 

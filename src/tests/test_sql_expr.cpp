@@ -203,6 +203,28 @@ void testSelect(Engine& e) {
     expectError(e, "SELECT c0 FROM t GROUP BY COUNT(*)", "aggregate functions are not allowed in GROUP BY");
 }
 
+void testHaving(Engine& e) {
+    expect(e, "SELECT c0 % 2, COUNT(*) FROM t GROUP BY c0 % 2 HAVING COUNT(*) > 2", {{"1", "3"}});
+    expect(e, "SELECT c0 % 2 AS p FROM t GROUP BY p HAVING SUM(c0) >= 6 AND MIN(c0) > 1", ids({"0"}));
+    expect(e, "SELECT c1 FROM t GROUP BY c1 HAVING c1 > 0 ORDER BY 1", ids({"7", "10"}));  // on a group key
+    expect(e, "SELECT c0 % 2 FROM t GROUP BY c0 % 2 HAVING MAX(c0) - MIN(c0) = 2", ids({"0"}));  // not selected
+    // Without GROUP BY the whole table is one group.
+    expect(e, "SELECT COUNT(*) FROM t HAVING COUNT(*) > 10", {});
+    expect(e, "SELECT COUNT(*) FROM t HAVING COUNT(*) > 1", {{"5"}});
+    // Three-valued logic: SUM over only NULLs is NULL, so NOT (... > 0) is UNKNOWN there.
+    expect(e, "SELECT c1 + 1 AS k, COUNT(*) FROM t GROUP BY c1 + 1 HAVING NOT (SUM(c3) > 0)", {{"-2", "1"}});
+    expect(e, "SELECT c1 + 1 AS k FROM t GROUP BY c1 + 1 HAVING SUM(c3) IS NULL", ids({"8"}));
+    expect(e, "SELECT c0 % 3 AS m, SUM(c0) FROM t GROUP BY m HAVING SUM(c0) BETWEEN 5 AND 7", {{"1", "5"}, {"2", "7"}});
+    expect(e, "SELECT c0 % 3 AS m, SUM(c0) FROM t GROUP BY m HAVING COUNT(*) IN (1) OR c0 % 3 = 2",
+           {{"0", "3"}, {"2", "7"}});
+    expect(e, "SELECT c0 % 2, COUNT(*) FROM t GROUP BY c0 % 2 HAVING COUNT(*) > 1 ORDER BY 2 DESC LIMIT 1", {{"1", "3"}});
+    check(planHas(e, "SELECT c0 % 2 FROM t GROUP BY c0 % 2 HAVING COUNT(*) > 2", "2 groups, 1 kept by HAVING"),
+          "EXPLAIN reports HAVING");
+    expectError(e, "SELECT c0 FROM t GROUP BY c0 HAVING c1 > 1", "column c1 must appear in GROUP BY");
+    expectError(e, "SELECT c0 % 2 AS p FROM t GROUP BY p HAVING p > 0", "expected column reference like c0");
+    expectError(e, "SELECT c0 FROM t GROUP BY c0 HAVING SUM(c2) > 1", "sum(c2) requires a numeric column");
+}
+
 void testUpdateInsert(Engine& e) {
     run(e, "UPDATE t SET c1 = c1 * 2 + 1, c2 = c2 || '!' WHERE c0 <= 2");
     expect(e, "SELECT c1, c2 FROM t WHERE c0 <= 2 ORDER BY c0", {{"21", "ada!"}, {"-5", "bob!"}});
@@ -247,6 +269,8 @@ void testJoins(Engine& e) {
                   {"a.c0 + b.c0", "count(*)"}, {ColType::INT64, ColType::INT64});
     expect(e, "SELECT a.c0 + b.c0, COUNT(*) FROM a JOIN b ON a.c0 = b.c0 GROUP BY a.c0 + b.c0",
            {{"2", "1"}, {"4", "1"}, {"6", "1"}});
+    expect(e, "SELECT a.c0 % 2, SUM(b.c1) FROM a JOIN b ON a.c0 = b.c0 GROUP BY a.c0 % 2 HAVING SUM(b.c1) > 5",
+           {{"0", "10"}});
     const std::string pushed = "SELECT a.c0 FROM a JOIN b ON a.c0 = b.c0 WHERE a.c1 * 2 > 11 AND b.c1 - a.c0 >= 0";
     expect(e, pushed, ids({"2"}));
     check(planHas(e, pushed, "Filter: c1 * 2 > 11"), "single-table expression pushed into the scan");
@@ -264,6 +288,7 @@ int main() {
         testWhere(e);
         testErrors(e);
         testSelect(e);
+        testHaving(e);
         testUpdateInsert(e);
         testJoins(e);
     }

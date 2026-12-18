@@ -722,7 +722,7 @@ a filter); disabling the pushdown rule makes it fail; psycopg 3 LEFT JOIN.
 
 ---
 
-### Expressions, HAVING (in progress)
+### Expressions and HAVING (complete)
 
 **Expression engine (done).** `sql::Expr` (SqlExpr.cpp): `+ - * / %`, unary minus, `||`,
 `COALESCE`, `NULLIF`, `ABS`, `ROUND`, `LENGTH`, `UPPER`, `LOWER`, with type inference and
@@ -751,6 +751,14 @@ its exact accumulator. Describe (pgwire) reports expression column names and typ
 Coverage: `test_sql_expr` (headers / types / describe, aggregates of and over expressions,
 GROUP BY forms, ORDER BY forms, DISTINCT, joins, COPY, transactions, errors) and psycopg 3.
 
+**HAVING (done).** `HAVING` after `GROUP BY` (or without it: one group), with the WHERE
+grammar plus aggregates. The planner rewrites its leaves onto the group row (plain columns
+must be group keys; aggregates become slots even when not selected) and filters group rows
+with the row-wise three-valued evaluator; EXPLAIN reports how many groups HAVING kept.
+Coverage: `test_sql_expr` (key / aggregate / unselected-aggregate filters, no GROUP BY,
+NULL aggregates under NOT and IS NULL, BETWEEN / IN / OR forms, joins, errors) and psycopg 3;
+`test_sql_expr`, `test_sql_join`, `test_sql_nulls` clean under ASan / UBSan.
+
 ---
 
 ## Known Issues / Next Work
@@ -758,7 +766,8 @@ GROUP BY forms, ORDER BY forms, DISTINCT, joins, COPY, transactions, errors) and
 ### Next Logical Steps
 
 - GPU hash join (build / probe kernels; today the join step is CPU, only its scans use the GPU)
-- `HAVING`, arithmetic expressions, subqueries
+- Subqueries (`IN (SELECT ...)`, scalar subqueries) and CTEs
+- `CASE WHEN`, `LIKE`, casts (`::`, `CAST`)
 - TLS + SCRAM authentication for `pgserve`
 
 ### GPU Group By Performance

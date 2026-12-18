@@ -127,6 +127,8 @@ def run_psycopg3(port):
     check(cur.fetchall() == [(8, 3.0, "name4!")], "psycopg3 expression values")
     cur.execute("SELECT c0 %% 2 AS p, count(*) FROM people WHERE c0 <= %s GROUP BY p ORDER BY p", (4,))
     check(cur.fetchall() == [(0, 2), (1, 2)], "psycopg3 GROUP BY alias")
+    cur.execute("SELECT c0 %% 2, count(*) FROM people GROUP BY 1 HAVING count(*) > %s ORDER BY 1", (25,))
+    check(cur.fetchall() == [(1, 26)], "psycopg3 HAVING with a parameter")
     cur.execute("UPDATE maybe SET c1 = %s WHERE c0 = %s", (None, 3))
     cur.execute("SELECT count(c1) FROM maybe")
     check(cur.fetchone() == (1,), "psycopg3 UPDATE to NULL parameter")

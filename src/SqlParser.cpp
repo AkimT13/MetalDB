@@ -330,6 +330,12 @@ private:
                 for (const auto& k : query.groupItems) query.groupBy.push_back(k->column);
         }
 
+        if (matchKeyword("HAVING")) {  // a predicate over groups: aggregates allowed
+            allowAggregates_ = true;
+            query.having = parseOr();
+            allowAggregates_ = false;
+        }
+
         if (matchKeyword("ORDER")) {
             expectKeyword("BY");
             do {
@@ -431,6 +437,7 @@ private:
             fixExpr(item.expr);
         }
         if (query.where) walk(*query.where);
+        if (query.having) walk(*query.having);
         for (auto& key : query.groupBy) fix(key);
         for (auto& key : query.groupItems) fixExpr(key);
         for (auto& key : query.orderBy) {
