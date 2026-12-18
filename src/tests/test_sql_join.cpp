@@ -225,7 +225,7 @@ void testErrors(Engine& e) {
     expectError(e, "SELECT * FROM users u JOIN orders o ON u.c0 = u.c2", "must compare a column of \"o\"");
     expectError(e, "SELECT * FROM users u JOIN orders o ON u.c1 = o.c1", "cannot join STRING u.c1 with UINT32 o.c1");
     expectError(e, "SELECT * FROM users u JOIN nope n ON u.c0 = n.c0", "table 'nope' does not exist");
-    expectError(e, "SELECT u.c1, COUNT(*) FROM users u JOIN orders o ON u.c0 = o.c1", "cannot be mixed");
+    expectError(e, "SELECT u.c1, COUNT(*) FROM users u JOIN orders o ON u.c0 = o.c1", "must appear in GROUP BY");
     expectError(e, "SELECT u.c1 FROM users u JOIN orders o ON u.c0 = o.c1 WHERE o.c3 = 5", "is STRING");
     expectError(e, "SELECT SUM(u.c1) FROM users u JOIN orders o ON u.c0 = o.c1", "requires a numeric column");
     // Single-table statements accept their own qualifier and reject others.

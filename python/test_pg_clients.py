@@ -121,6 +121,12 @@ def run_psycopg3(port):
     cur.execute("SELECT p.c0, o.c1 FROM people p LEFT JOIN pets o ON p.c0 = o.c0 WHERE p.c0 BETWEEN %s AND %s "
                 "ORDER BY p.c0, o.c1", (2, 3))
     check(cur.fetchall() == [(2, "kit"), (2, "tom"), (3, None)], "psycopg3 LEFT JOIN NULLs")
+    cur.execute("SELECT c0 * 2 AS dbl, c2 / 2, c1 || '!' FROM people WHERE c0 = %s", (4,))
+    check([d.name for d in cur.description] == ["dbl", "c2 / 2", "c1 || '!'"], "psycopg3 expression column names")
+    check([d.type_code for d in cur.description] == [20, 701, 25], "psycopg3 expression column OIDs")
+    check(cur.fetchall() == [(8, 3.0, "name4!")], "psycopg3 expression values")
+    cur.execute("SELECT c0 %% 2 AS p, count(*) FROM people WHERE c0 <= %s GROUP BY p ORDER BY p", (4,))
+    check(cur.fetchall() == [(0, 2), (1, 2)], "psycopg3 GROUP BY alias")
     cur.execute("UPDATE maybe SET c1 = %s WHERE c0 = %s", (None, 3))
     cur.execute("SELECT count(c1) FROM maybe")
     check(cur.fetchone() == (1,), "psycopg3 UPDATE to NULL parameter")

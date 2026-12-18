@@ -143,6 +143,66 @@ void testErrors(Engine& e) {
     expectError(e, "SELECT c0 FROM t WHERE c0 + = 1", "expected an expression");
 }
 
+void expectHeaders(Engine& e, const std::string& sql, const std::vector<std::string>& headers,
+                   const std::vector<ColType>& types) {
+    const auto r = run(e, sql);
+    check(r.headers == headers, "headers of " + sql);
+    check(r.types == types, "types of " + sql);
+    const auto d = describeMiniSQL(e, sql);
+    check(d.headers == headers && d.types == types, "describe of " + sql);
+}
+
+void testSelect(Engine& e) {
+    expect(e, "SELECT c0, c0 + c1, c1 * 2 AS dbl, c2 || '!' FROM t ORDER BY c0",
+           {{"1", "11", "20", "ada!"}, {"2", "-1", "-6", "bob!"}, {"3", "NULL", "NULL", "cy!"},
+            {"4", "11", "14", "NULL"}, {"5", "5", "0", "eve!"}});
+    expectHeaders(e, "SELECT c0, c0 + c1, c1 * 2 AS dbl, c2 || '!' FROM t", {"c0", "c0 + c1", "dbl", "c2 || '!'"},
+                  {ColType::UINT32, ColType::INT64, ColType::INT64, ColType::STRING});
+    expect(e, "SELECT c0 / 2, c0 / 2.0, c0 % 3, -c0, abs(c3), round(c3, 1) FROM t WHERE c0 = 5",
+           {{"2", "2.5", "2", "-5", "0.4", "0.4"}});
+    expect(e, "SELECT 1 + 2 AS three, 'a' || 'b' AS ab, coalesce(c1, -1) FROM t WHERE c0 = 3", {{"3", "ab", "-1"}});
+    expect(e, "SELECT *, c0 * 10 FROM t WHERE c0 = 1", {{"1", "10", "ada", "1.5", "10"}});
+    // ORDER BY an expression that is not selected, an alias, and an alias on the simple path.
+    expect(e, "SELECT c0 FROM t ORDER BY c3 * -1", ids({"3", "1", "5", "2", "4"}));
+    expect(e, "SELECT c0, c0 * c0 AS sq FROM t ORDER BY sq DESC LIMIT 2", {{"5", "25"}, {"4", "16"}});
+    expect(e, "SELECT c0 AS id FROM t ORDER BY id DESC LIMIT 2", ids({"5", "4"}));
+    expectHeaders(e, "SELECT c0 AS id, c2 name FROM t", {"id", "name"}, {ColType::UINT32, ColType::STRING});
+    expect(e, "SELECT DISTINCT c0 % 2 FROM t", ids({"0", "1"}));
+    // Aggregates of expressions and expressions of aggregates.
+    expect(e, "SELECT SUM(c0 * 2), AVG(c0 + 0.5), MAX(length(c2)), COUNT(c1 + 1) FROM t", {{"30", "3.5", "3", "4"}});
+    expect(e, "SELECT SUM(c0) / COUNT(*), SUM(c1) * 1.0 / COUNT(c1), MAX(c0) - MIN(c0) FROM t", {{"3", "3.5", "4"}});
+    expectHeaders(e, "SELECT SUM(c0) / COUNT(*) AS mean FROM t", {"mean"}, {ColType::INT64});
+    // GROUP BY an expression, a position, or an alias; expressions over group keys.
+    const Rows parity = {{"0", "2", "6"}, {"1", "3", "9"}};
+    expect(e, "SELECT c0 % 2 AS parity, COUNT(*), SUM(c0) FROM t GROUP BY c0 % 2", parity);
+    expect(e, "SELECT c0 % 2, COUNT(*), SUM(c0) FROM t GROUP BY 1", parity);
+    expect(e, "SELECT c0 % 2 AS p, COUNT(*), SUM(c0) FROM t GROUP BY p", parity);
+    expect(e, "SELECT (c0 % 2) * 10, COUNT(*) FROM t GROUP BY c0 % 2", {{"0", "2"}, {"10", "3"}});
+    expect(e, "SELECT c1 + 1, COUNT(*) FROM t GROUP BY c1 + 1",
+           {{"-2", "1"}, {"1", "1"}, {"8", "1"}, {"11", "1"}, {"NULL", "1"}});
+    expect(e, "SELECT c0 * 2 FROM t GROUP BY c0 ORDER BY 1 DESC LIMIT 1", ids({"10"}));
+    // ORDER BY an aggregate that is not selected.
+    expect(e, "SELECT c2 FROM t WHERE c2 IS NOT NULL GROUP BY c2 ORDER BY COUNT(*) DESC, c2",
+           ids({"ada", "bob", "cy", "eve"}));
+    check(planHas(e, "SELECT c0 % 2, COUNT(*) FROM t GROUP BY c0 % 2", "Aggregate: CPU hash aggregation on (c0 % 2)"),
+          "EXPLAIN group-by expression");
+    // COPY of an expression query; a transaction's pending rows feed expressions.
+    run(e, "COPY (SELECT c0, c0 * 1.5 AS x FROM t WHERE c0 <= 2 ORDER BY c0) TO 'expr.csv' WITH HEADER");
+    Session s(e);
+    s.execute("BEGIN");
+    s.execute("INSERT INTO t VALUES (6, 1, 'x', 1)");
+    check(s.execute("SELECT SUM(c0 * 2) FROM t").rows == Rows({{"42"}}), "SELECT expression over pending rows");
+    s.execute("ROLLBACK");
+
+    expectError(e, "SELECT c1 + 1, COUNT(*) FROM t", "column c1 must appear in GROUP BY");
+    expectError(e, "SELECT DISTINCT c0 + 1, COUNT(*) FROM t", "SELECT DISTINCT cannot be combined");
+    expectError(e, "SELECT c2 + 1 FROM t", "operator + needs numbers");
+    expectError(e, "SELECT c0 FROM t ORDER BY nosuch", "column \"nosuch\" does not exist");
+    expectError(e, "SELECT c0 FROM t GROUP BY 9", "GROUP BY position 9 is not in select list");
+    expectError(e, "SELECT SUM(COUNT(*)) FROM t", "cannot be nested");
+    expectError(e, "SELECT c0 FROM t GROUP BY COUNT(*)", "aggregate functions are not allowed in GROUP BY");
+}
+
 void testUpdateInsert(Engine& e) {
     run(e, "UPDATE t SET c1 = c1 * 2 + 1, c2 = c2 || '!' WHERE c0 <= 2");
     expect(e, "SELECT c1, c2 FROM t WHERE c0 <= 2 ORDER BY c0", {{"21", "ada!"}, {"-5", "bob!"}});
@@ -181,6 +241,12 @@ void testJoins(Engine& e) {
     run(e, "INSERT INTO a VALUES (1, 5), (2, 6), (3, 9)");
     run(e, "INSERT INTO b VALUES (1, 1), (2, 10), (3, 0)");
     expect(e, "SELECT a.c0 FROM a JOIN b ON a.c0 = b.c0 WHERE a.c1 + b.c1 > 7 ORDER BY 1", ids({"2", "3"}));
+    expect(e, "SELECT a.c0, a.c1 + b.c1 AS total FROM a JOIN b ON a.c0 = b.c0 ORDER BY total DESC",
+           {{"2", "16"}, {"3", "9"}, {"1", "6"}});
+    expectHeaders(e, "SELECT a.c0 + b.c0, COUNT(*) FROM a JOIN b ON a.c0 = b.c0 GROUP BY a.c0 + b.c0",
+                  {"a.c0 + b.c0", "count(*)"}, {ColType::INT64, ColType::INT64});
+    expect(e, "SELECT a.c0 + b.c0, COUNT(*) FROM a JOIN b ON a.c0 = b.c0 GROUP BY a.c0 + b.c0",
+           {{"2", "1"}, {"4", "1"}, {"6", "1"}});
     const std::string pushed = "SELECT a.c0 FROM a JOIN b ON a.c0 = b.c0 WHERE a.c1 * 2 > 11 AND b.c1 - a.c0 >= 0";
     expect(e, pushed, ids({"2"}));
     check(planHas(e, pushed, "Filter: c1 * 2 > 11"), "single-table expression pushed into the scan");
@@ -197,6 +263,7 @@ int main() {
         setup(e);
         testWhere(e);
         testErrors(e);
+        testSelect(e);
         testUpdateInsert(e);
         testJoins(e);
     }

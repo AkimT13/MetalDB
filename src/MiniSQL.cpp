@@ -834,6 +834,7 @@ struct JoinPlan {
     // keys[j] joins sources[j + 1]: (combined column of an earlier table, local column of sources[j + 1])
     std::vector<std::vector<std::pair<uint16_t, uint16_t>>> keys;
     std::shared_ptr<WhereExpr> residual;  // conjuncts spanning tables (combined columns)
+    std::vector<ExprPtr> groupKeys;       // GROUP BY items (positions / aliases resolved)
 };
 
 std::vector<std::string> statementTables(const ParsedQuery& query) {
@@ -846,6 +847,44 @@ ExprPtr cloneExpr(const Expr& e) {
     auto copy = std::make_shared<Expr>(e);
     for (auto& a : copy->args) a = cloneExpr(*a);
     return copy;
+}
+
+ExprPtr columnExpr(const ColumnRef& ref) {
+    auto e = std::make_shared<Expr>();
+    e->kind = Expr::Kind::Column;
+    e->column = ref;
+    return e;
+}
+
+// A select item as an expression: columns and aggregate calls become Expr nodes.
+ExprPtr selectItemExpr(const SelectItem& item) {
+    if (item.kind == SelectItem::Kind::Expr) return item.expr;
+    if (item.kind == SelectItem::Kind::Column) return columnExpr(item.column);
+    auto e = std::make_shared<Expr>();
+    e->kind = Expr::Kind::Aggregate;
+    switch (item.kind) {
+        case SelectItem::Kind::CountStar: e->name = "count"; e->star = true; return e;
+        case SelectItem::Kind::Count: e->name = "count"; break;
+        case SelectItem::Kind::Sum: e->name = "sum"; break;
+        case SelectItem::Kind::Min: e->name = "min"; break;
+        case SelectItem::Kind::Max: e->name = "max"; break;
+        case SelectItem::Kind::Avg: e->name = "avg"; break;
+        default: throw std::invalid_argument("not an expression");
+    }
+    e->args.push_back(columnExpr(item.column));
+    return e;
+}
+
+// The SelectItem kind formatAggregate expects for an aggregate call.
+SelectItem aggregateItem(const Expr& agg) {
+    SelectItem item;
+    if (agg.star) item.kind = SelectItem::Kind::CountStar;
+    else if (agg.name == "count") item.kind = SelectItem::Kind::Count;
+    else if (agg.name == "sum") item.kind = SelectItem::Kind::Sum;
+    else if (agg.name == "min") item.kind = SelectItem::Kind::Min;
+    else if (agg.name == "max") item.kind = SelectItem::Kind::Max;
+    else item.kind = SelectItem::Kind::Avg;
+    return item;
 }
 
 std::shared_ptr<WhereExpr> cloneWhere(const WhereExpr& e) {
@@ -946,7 +985,7 @@ JoinPlan planJoin(Engine& engine, const ParsedQuery& query) {
         }
         const JoinSource& src = plan.sources[found];
         ref.qualifier = src.alias;
-        ref.text = src.alias + "." + col;
+        ref.text = plan.sources.size() > 1 ? src.alias + "." + col : col;  // one table: plain cN headers
         ref.index = static_cast<uint16_t>(src.offset + ref.index);
         return found;
     };
@@ -973,7 +1012,12 @@ JoinPlan planJoin(Engine& engine, const ParsedQuery& query) {
             continue;
         }
         SelectItem resolved = item;
-        if (resolved.kind != SelectItem::Kind::CountStar) resolve(resolved.column);
+        if (resolved.kind == SelectItem::Kind::Expr) {
+            resolved.expr = cloneExpr(*item.expr);
+            forEachExprColumn(*resolved.expr, resolve);
+        } else if (resolved.kind != SelectItem::Kind::CountStar) {
+            resolve(resolved.column);
+        }
         q.selectItems.push_back(resolved);
     }
     if (q.where) {
@@ -983,8 +1027,32 @@ JoinPlan planJoin(Engine& engine, const ParsedQuery& query) {
     for (auto& key : q.groupBy) resolve(key);
     for (auto& key : q.orderBy) {
         if (key.position != 0) continue;
-        if (key.item.kind != SelectItem::Kind::CountStar) resolve(key.item.column);
+        if (key.item.kind == SelectItem::Kind::Expr) {
+            key.item.expr = cloneExpr(*key.item.expr);
+            if (key.item.expr->kind != Expr::Kind::Name) forEachExprColumn(*key.item.expr, resolve);
+        } else if (key.item.kind != SelectItem::Kind::CountStar) {
+            resolve(key.item.column);
+        }
         key.header = key.item.header();
+    }
+    // GROUP BY items: an integer is an output position, a bare name an output alias.
+    for (const auto& item : query.groupItems) {
+        ExprPtr key;
+        if (item->kind == Expr::Kind::Literal && item->literal.kind == TokenKind::Number) {
+            const unsigned long pos = std::strtoul(item->literal.text.c_str(), nullptr, 10);
+            if (pos == 0 || pos > q.selectItems.size())
+                throw std::invalid_argument("GROUP BY position " + item->literal.text + " is not in select list");
+            key = selectItemExpr(q.selectItems[pos - 1]);
+        } else if (item->kind == Expr::Kind::Name) {
+            for (const auto& sel : q.selectItems)
+                if (sel.alias == item->name) key = selectItemExpr(sel);
+            if (!key) throw std::invalid_argument("column \"" + item->name + "\" does not exist");
+        } else {
+            key = cloneExpr(*item);
+            forEachExprColumn(*key, resolve);
+        }
+        if (exprHasAggregate(*key)) throw std::invalid_argument("aggregate functions are not allowed in GROUP BY");
+        plan.groupKeys.push_back(key);
     }
 
     for (size_t j = 0; j < query.joins.size(); ++j) {
@@ -1008,7 +1076,7 @@ JoinPlan planJoin(Engine& engine, const ParsedQuery& query) {
         plan.keys.push_back(std::move(keys));
     }
 
-    validateQueryShape(plan.types, q);
+    if (q.where) validateWhere(plan.types, *q.where);
 
     // Tables an outer join can NULL-extend: the joined table of LEFT, everything
     // before it for RIGHT, both sides of FULL.
@@ -1060,11 +1128,14 @@ JoinPlan planJoin(Engine& engine, const ParsedQuery& query) {
         JoinSource& src = plan.sources[sourceOf(combined)];
         src.needed[combined - src.offset] = true;
     };
-    for (const auto& item : q.selectItems)
-        if (item.kind != SelectItem::Kind::CountStar) need(item.column.index);
-    for (const auto& key : q.groupBy) need(key.index);
+    auto needExpr = [&](const ExprPtr& e) {
+        if (e) forEachExprColumn(*e, [&](const ColumnRef& ref) { need(ref.index); });
+    };
+    for (const auto& item : q.selectItems) needExpr(selectItemExpr(item));
+    for (const auto& key : plan.groupKeys) needExpr(key);
     for (const auto& key : q.orderBy)
-        if (key.position == 0 && key.item.kind != SelectItem::Kind::CountStar) need(key.item.column.index);
+        if (key.position == 0 && !(key.item.kind == SelectItem::Kind::Expr && key.item.expr->kind == Expr::Kind::Name))
+            needExpr(selectItemExpr(key.item));
     for (size_t j = 0; j < plan.keys.size(); ++j)
         for (const auto& [l, r] : plan.keys[j]) {
             need(l);
@@ -1148,8 +1219,149 @@ bool encodeJoinKey(const std::vector<ColValue>& row, const std::vector<uint16_t>
     return true;
 }
 
-MiniSQLResult executeJoinSelect(Engine& engine, const ParsedQuery& query) {
+// Rewrites a HAVING tree's leaves from the combined row to the group row.
+template <class Rewrite>
+void rewriteHaving(WhereExpr& having, Rewrite& rewrite) {
+    forEachLeaf(having, [&](WhereExpr& leaf) {
+        auto rewriteColumn = [&](ColumnRef& ref) {
+            const ExprPtr e = rewrite(columnExpr(ref));
+            ref = e->column;  // a plain column must be a group key: rewrite yields its column
+        };
+        if (leaf.kind == WhereExpr::Kind::ExprCompare || leaf.kind == WhereExpr::Kind::ExprIsNull) {
+            leaf.lhsExpr = rewrite(leaf.lhsExpr);
+            if (leaf.rhsExpr) leaf.rhsExpr = rewrite(leaf.rhsExpr);
+            return;
+        }
+        rewriteColumn(leaf.column);
+        if (leaf.kind == WhereExpr::Kind::ColumnCompare) rewriteColumn(leaf.rhs);
+    });
+}
+
+// Output side of a row query (execution and describe share it). Non-aggregate:
+// outputs are expressions over the combined row. Aggregate: rows are first reduced
+// to one row per group holding [group keys..., aggregate slots...], and outputs,
+// HAVING, and hidden ORDER BY columns are expressions over that row.
+struct OutputPlan {
+    bool aggregate = false;
+    std::vector<ExprPtr> outputs;  // visible items, then hidden ORDER BY columns
+    size_t visible = 0;
+    std::vector<std::string> headers;
+    std::vector<ColType> types;
+    std::vector<ExprPtr> keys;    // aggregate: group keys over the combined row
+    std::vector<ExprPtr> slots;   // aggregate: distinct aggregate calls over the combined row
+    std::vector<ColType> slotInputTypes;
+    std::shared_ptr<WhereExpr> having;  // aggregate: over the group row
+};
+
+OutputPlan planOutputs(const JoinPlan& plan) {
+    const ParsedQuery& q = plan.query;
+    OutputPlan out;
+    std::vector<ExprPtr> exprs;
+    for (const auto& item : q.selectItems) {
+        exprs.push_back(selectItemExpr(item));
+        out.headers.push_back(item.outputName());
+    }
+    out.visible = exprs.size();
+    // ORDER BY keys that are not output columns are computed as hidden columns.
+    for (const auto& key : q.orderBy) {
+        if (key.position != 0) continue;
+        if (std::find(out.headers.begin(), out.headers.begin() + static_cast<std::ptrdiff_t>(out.visible), key.header) !=
+            out.headers.begin() + static_cast<std::ptrdiff_t>(out.visible))
+            continue;
+        if (key.item.kind == SelectItem::Kind::Expr && key.item.expr->kind == Expr::Kind::Name)
+            throw std::invalid_argument("column \"" + key.header + "\" does not exist");
+        exprs.push_back(selectItemExpr(key.item));
+        out.headers.push_back(key.header);
+    }
+
+    out.aggregate = !plan.groupKeys.empty() || q.having;
+    for (const auto& e : exprs) out.aggregate = out.aggregate || exprHasAggregate(*e);
+    if (q.distinct && out.aggregate)
+        throw std::invalid_argument("SELECT DISTINCT cannot be combined with aggregates or GROUP BY");
+
+    if (!out.aggregate) {
+        out.outputs = exprs;
+        for (const auto& e : exprs) out.types.push_back(inferExprType(*e, plan.types).value_or(ColType::STRING));
+        return out;
+    }
+
+    out.keys = plan.groupKeys;
+    std::vector<std::string> keyText;
+    std::vector<ColType> groupTypes;
+    for (const auto& k : out.keys) {
+        keyText.push_back(exprToString(*k));
+        groupTypes.push_back(inferExprType(*k, plan.types).value_or(ColType::STRING));
+    }
+    std::vector<std::string> slotText;
+    std::vector<ColType> slotTypes;
+    // Rewrites an expression over the combined row into one over the group row.
+    std::function<ExprPtr(const ExprPtr&)> rewrite = [&](const ExprPtr& e) -> ExprPtr {
+        const std::string text = exprToString(*e);
+        for (size_t k = 0; k < keyText.size(); ++k)
+            if (keyText[k] == text) {
+                ColumnRef ref{static_cast<uint16_t>(k), text, ""};
+                return columnExpr(ref);
+            }
+        switch (e->kind) {
+            case Expr::Kind::Aggregate: {
+                size_t s = std::find(slotText.begin(), slotText.end(), text) - slotText.begin();
+                if (s == slotText.size()) {
+                    slotTypes.push_back(inferExprType(*e, plan.types).value_or(ColType::STRING));
+                    out.slotInputTypes.push_back(e->star ? ColType::INT64
+                                                         : inferExprType(*e->args[0], plan.types).value_or(ColType::INT64));
+                    out.slots.push_back(e);
+                    slotText.push_back(text);
+                }
+                ColumnRef ref{static_cast<uint16_t>(out.keys.size() + s), text, ""};
+                return columnExpr(ref);
+            }
+            case Expr::Kind::Column:
+                throw std::invalid_argument("column " + e->column.text +
+                                            " must appear in GROUP BY or be used in an aggregate");
+            case Expr::Kind::Name:
+                throw std::invalid_argument("column \"" + e->name + "\" does not exist");
+            case Expr::Kind::Literal:
+                return e;
+            default: {
+                auto copy = std::make_shared<Expr>(*e);
+                for (auto& a : copy->args) a = rewrite(a);
+                return copy;
+            }
+        }
+    };
+    for (const auto& e : exprs) out.outputs.push_back(rewrite(e));
+    if (q.having) {
+        out.having = cloneWhere(*q.having);
+        rewriteHaving(*out.having, rewrite);
+    }
+    std::vector<ColType> rowTypes = groupTypes;
+    rowTypes.insert(rowTypes.end(), slotTypes.begin(), slotTypes.end());
+    for (const auto& e : out.outputs) out.types.push_back(inferExprType(*e, rowTypes).value_or(ColType::STRING));
+    if (out.having) validateWhere(rowTypes, *out.having);
+    return out;
+}
+
+// Group-row value of an aggregate slot. Integer SUMs outside INT64 become DOUBLE here
+// (only when used inside an expression; a bare SUM output prints exactly).
+ColValue slotValue(const Expr& agg, ColType inputType, const AggregateState& st) {
+    if (agg.star || agg.name == "count") return ColValue(static_cast<int64_t>(st.count));
+    if (!st.hasValue) return ColValue::Null(agg.type.value_or(ColType::INT64));
+    if (agg.name == "min") return st.min;
+    if (agg.name == "max") return st.max;
+    if (agg.name == "avg") {
+        const long double total = static_cast<long double>(st.intSum) + st.floatSum;
+        return ColValue(static_cast<double>(total / static_cast<long double>(st.count)));
+    }
+    if (inputType == ColType::UINT32 || inputType == ColType::INT64) {
+        if (st.intSum >= INT64_MIN && st.intSum <= INT64_MAX) return ColValue(static_cast<int64_t>(st.intSum));
+        return ColValue(static_cast<double>(st.intSum));
+    }
+    return ColValue(static_cast<double>(st.floatSum));
+}
+
+MiniSQLResult executeRowQuery(Engine& engine, const ParsedQuery& query) {
     JoinPlan plan = planJoin(engine, query);
+    const OutputPlan out = planOutputs(plan);
     const ParsedQuery& q = plan.query;
     const size_t width = plan.types.size();
 
@@ -1234,60 +1446,117 @@ MiniSQLResult executeJoinSelect(Engine& engine, const ParsedQuery& query) {
               " of " + std::to_string(before) + " rows");
     }
 
-    auto cell = [&](size_t i, uint16_t c) { return std::optional<ColValue>(rows[i][c]); };
-    bool aggregateQuery = false;
-    for (const auto& item : q.selectItems) aggregateQuery = aggregateQuery || item.isAggregate();
-
     MiniSQLResult result;
-    if (q.distinct) {
-        ParsedQuery grouped = q;
-        grouped.distinct = false;
-        for (const auto& item : grouped.selectItems) {
-            const bool seen = std::any_of(grouped.groupBy.begin(), grouped.groupBy.end(),
-                                          [&](const ColumnRef& k) { return k.index == item.column.index; });
-            if (!seen) grouped.groupBy.push_back(item.column);
-        }
-        result = groupRows(rows.size(), cell, plan.types, grouped, grouped.groupBy);
-    } else if (!q.groupBy.empty()) {
-        result = groupRows(rows.size(), cell, plan.types, q, q.groupBy);
-    } else if (aggregateQuery) {
-        result = aggregateRows(rows.size(), cell, plan.types, q);
-    } else {
-        // Projection; ORDER BY columns that are not selected ride along hidden.
-        std::vector<uint16_t> cols;
-        for (const auto& item : q.selectItems) {
-            cols.push_back(item.column.index);
-            result.headers.push_back(item.header());
-            result.types.push_back(plan.types[item.column.index]);
-        }
-        const size_t visible = cols.size();
-        for (const auto& key : q.orderBy) {
-            if (key.position != 0 || key.item.kind != SelectItem::Kind::Column) continue;
-            if (std::find(result.headers.begin(), result.headers.end(), key.header) != result.headers.end()) continue;
-            cols.push_back(key.item.column.index);
-            result.headers.push_back(key.header);
-            result.types.push_back(plan.types[key.item.column.index]);
-        }
-        trace("Project: " + std::to_string(visible) + " column(s) over " + std::to_string(rows.size()) + " rows");
-        result.rows.reserve(rows.size());
+    result.headers = out.headers;
+    result.types = out.types;
+    if (!out.aggregate) {
+        std::vector<std::vector<ColValue>> values;
+        values.reserve(rows.size());
         for (const auto& r : rows) {
-            RowBuilder out;
-            for (uint16_t c : cols) out.add(r[c]);
-            out.addTo(result);
+            std::vector<ColValue> v;
+            v.reserve(out.outputs.size());
+            for (const auto& e : out.outputs) v.push_back(evalExpr(*e, r));
+            values.push_back(std::move(v));
         }
-        if (!q.orderBy.empty())
-            trace("Sort: " + std::to_string(q.orderBy.size()) + " key(s), " + std::to_string(result.rows.size()) + " rows");
-        applyOrderAndLimit(q, result, false);
-        result.headers.resize(visible);
-        result.types.resize(visible);
-        for (auto& row : result.rows) row.resize(visible);
-        for (auto& row : result.nulls)
-            if (row.size() > visible) row.resize(visible);
-        return result;
+        if (q.distinct) {  // one row per distinct visible tuple, sorted by it
+            auto less = [&](const std::vector<ColValue>& a, const std::vector<ColValue>& b) {
+                for (size_t c = 0; c < out.visible; ++c) {
+                    if (a[c] < b[c]) return true;
+                    if (b[c] < a[c]) return false;
+                }
+                return false;
+            };
+            std::stable_sort(values.begin(), values.end(), less);
+            values.erase(std::unique(values.begin(), values.end(),
+                                     [&](const auto& a, const auto& b) { return !less(a, b) && !less(b, a); }),
+                         values.end());
+            trace("Distinct: " + std::to_string(values.size()) + " rows");
+        }
+        trace("Project: " + std::to_string(out.visible) + " column(s) over " + std::to_string(values.size()) + " rows");
+        for (const auto& v : values) {
+            RowBuilder b;
+            for (const auto& cell : v) b.add(cell);
+            b.addTo(result);
+        }
+    } else {
+        // Hash aggregation: one group per distinct key tuple (NULLs group together).
+        struct Group {
+            std::vector<ColValue> key;
+            std::vector<AggregateState> states;
+            uint64_t rows = 0;
+        };
+        std::vector<Group> groups;
+        std::unordered_map<std::string, size_t> index;
+        std::string encoded;
+        for (const auto& r : rows) {
+            std::vector<ColValue> key;
+            encoded.clear();
+            for (const auto& k : out.keys) {
+                key.push_back(evalExpr(*k, r));
+                const ColValue& v = key.back();
+                if (v.null) {
+                    encoded.push_back('\x7f');
+                    continue;
+                }
+                encoded.push_back(static_cast<char>(v.type));
+                const std::string text = v.type == ColType::STRING ? v.str : formatColValue(v);
+                const uint32_t len = static_cast<uint32_t>(text.size());
+                encoded.append(reinterpret_cast<const char*>(&len), sizeof(len));
+                encoded.append(text);
+            }
+            auto [it, fresh] = index.emplace(encoded, groups.size());
+            if (fresh) groups.push_back({std::move(key), std::vector<AggregateState>(out.slots.size()), 0});
+            Group& g = groups[it->second];
+            ++g.rows;
+            for (size_t s = 0; s < out.slots.size(); ++s)
+                if (!out.slots[s]->star) g.states[s].add(evalExpr(*out.slots[s]->args[0], r));
+        }
+        if (out.keys.empty() && groups.empty())  // aggregates without GROUP BY: always one row
+            groups.push_back({{}, std::vector<AggregateState>(out.slots.size()), 0});
+        for (auto& g : groups)
+            for (size_t s = 0; s < out.slots.size(); ++s)
+                if (out.slots[s]->star) g.states[s].count = g.rows;
+        std::sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) {
+            for (size_t k = 0; k < a.key.size(); ++k) {
+                if (a.key[k] < b.key[k]) return true;
+                if (b.key[k] < a.key[k]) return false;
+            }
+            return false;
+        });
+        size_t kept = 0;
+        for (const auto& g : groups) {
+            std::vector<ColValue> grow = g.key;
+            for (size_t s = 0; s < out.slots.size(); ++s)
+                grow.push_back(slotValue(*out.slots[s], out.slotInputTypes[s], g.states[s]));
+            if (out.having && !rowMatches(*out.having, grow)) continue;
+            ++kept;
+            RowBuilder b;
+            for (const auto& e : out.outputs) {
+                // A bare aggregate prints from its exact accumulator (128-bit integer sums).
+                if (e->kind == Expr::Kind::Column && e->column.index >= out.keys.size()) {
+                    const size_t s = e->column.index - out.keys.size();
+                    b.add(formatAggregate(out.slotInputTypes[s], aggregateItem(*out.slots[s]), g.states[s]));
+                } else {
+                    b.add(evalExpr(*e, grow));
+                }
+            }
+            b.addTo(result);
+        }
+        if (g_trace) {
+            std::string keyText;
+            for (const auto& k : out.keys) keyText += (keyText.empty() ? "" : ", ") + exprToString(*k);
+            trace("Aggregate: CPU hash aggregation on (" + keyText + "), " + std::to_string(groups.size()) + " groups" +
+                  (out.having ? ", " + std::to_string(kept) + " kept by HAVING" : std::string()));
+        }
     }
     if (!q.orderBy.empty())
         trace("Sort: " + std::to_string(q.orderBy.size()) + " key(s), " + std::to_string(result.rows.size()) + " rows");
     applyOrderAndLimit(q, result, false);
+    result.headers.resize(out.visible);
+    result.types.resize(out.visible);
+    for (auto& row : result.rows) row.resize(out.visible);
+    for (auto& row : result.nulls)
+        if (row.size() > out.visible) row.resize(out.visible);
     return result;
 }
 
@@ -1310,16 +1579,57 @@ private:
     std::vector<std::unique_lock<std::mutex>> locks_;
 };
 
-MiniSQLResult executeSelect(Engine& engine, const ParsedQuery& query) {
-    for (const auto& item : query.selectItems)
-        if (item.kind == SelectItem::Kind::Expr || !item.alias.empty())
-            throw std::invalid_argument("expressions and aliases in the SELECT list are not supported yet");
-    for (const auto& key : query.orderBy)
-        if (key.position == 0 && key.item.kind == SelectItem::Kind::Expr)
-            throw std::invalid_argument("ORDER BY expressions are not supported yet");
-    if (query.groupItems.size() != query.groupBy.size())
-        throw std::invalid_argument("GROUP BY expressions are not supported yet");
-    if (!query.joins.empty()) return executeJoinSelect(engine, query);
+// ORDER BY keys naming an output alias become output positions.
+ParsedQuery resolveOrderAliases(const ParsedQuery& query) {
+    ParsedQuery q = query;
+    for (auto& key : q.orderBy) {
+        if (key.position != 0) continue;
+        for (size_t i = 0; i < q.selectItems.size(); ++i)
+            if (!q.selectItems[i].alias.empty() && q.selectItems[i].alias == key.header) {
+                key.position = i + 1;
+                break;
+            }
+    }
+    return q;
+}
+
+// Whether a SELECT needs the row pipeline (joins, expressions, HAVING, computed
+// GROUP BY / ORDER BY) instead of the column-at-a-time single-table executor,
+// which keeps the GPU group-by fast path and LIMIT pushdown.
+bool needsRowPipeline(const ParsedQuery& q) {
+    if (!q.joins.empty() || q.having || q.groupItems.size() != q.groupBy.size()) return true;
+    bool aggregate = !q.groupBy.empty();
+    std::vector<std::string> headers;
+    for (const auto& item : q.selectItems) {
+        if (item.kind == SelectItem::Kind::Expr) return true;
+        aggregate = aggregate || item.isAggregate();
+        headers.push_back(item.header());
+    }
+    for (const auto& key : q.orderBy) {
+        if (key.position != 0) continue;
+        if (key.item.kind == SelectItem::Kind::Expr) return true;
+        // Aggregates (or ungrouped columns) ordered by but not selected.
+        if (aggregate && std::find(headers.begin(), headers.end(), key.header) == headers.end()) return true;
+    }
+    return false;
+}
+
+void applyAliases(const ParsedQuery& q, MiniSQLResult& result) {
+    for (size_t i = 0; i < q.selectItems.size() && i < result.headers.size(); ++i)
+        if (!q.selectItems[i].alias.empty()) result.headers[i] = q.selectItems[i].alias;
+}
+
+MiniSQLResult executeSingleTableSelect(Engine& engine, const ParsedQuery& query);
+
+MiniSQLResult executeSelect(Engine& engine, const ParsedQuery& original) {
+    const ParsedQuery query = resolveOrderAliases(original);
+    if (needsRowPipeline(query)) return executeRowQuery(engine, original);
+    MiniSQLResult result = executeSingleTableSelect(engine, query);
+    applyAliases(query, result);
+    return result;
+}
+
+MiniSQLResult executeSingleTableSelect(Engine& engine, const ParsedQuery& query) {
     Table& table = openExistingTable(engine, query.tableName);
     validateQueryShape(table, query);
 
@@ -1553,9 +1863,10 @@ MiniSQLResult describeMiniSQL(Engine& engine, const std::string& sqlText,
     if (stmt.kind != ParsedStatement::Kind::Select) return shape;
 
     StatementLocks locks(engine, statementTables(stmt.query));
-    if (!stmt.query.joins.empty()) {
-        const JoinPlan plan = planJoin(engine, stmt.query);
-        setGroupedHeaders(plan.types, plan.query, shape);
+    if (needsRowPipeline(resolveOrderAliases(stmt.query))) {
+        const OutputPlan out = planOutputs(planJoin(engine, stmt.query));
+        shape.headers.assign(out.headers.begin(), out.headers.begin() + static_cast<std::ptrdiff_t>(out.visible));
+        shape.types.assign(out.types.begin(), out.types.begin() + static_cast<std::ptrdiff_t>(out.visible));
         return shape;
     }
     Table& table = openExistingTable(engine, stmt.query.tableName);
@@ -1568,6 +1879,7 @@ MiniSQLResult describeMiniSQL(Engine& engine, const std::string& sqlText,
         }
     } else {
         setGroupedHeaders(table, stmt.query, shape);
+        applyAliases(stmt.query, shape);
     }
     return shape;
 }

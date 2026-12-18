@@ -158,6 +158,7 @@ struct ParsedQuery {
     std::shared_ptr<WhereExpr> where;  // null when there is no WHERE clause
     std::vector<ColumnRef> groupBy;    // GROUP BY, when every item is a plain column
     std::vector<ExprPtr> groupItems;   // every GROUP BY item in order (expressions, positions, aliases)
+    std::shared_ptr<WhereExpr> having; // null when there is no HAVING clause
     std::vector<OrderKey> orderBy;
     bool hasLimit = false;
     uint64_t limit = 0;

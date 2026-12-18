@@ -738,6 +738,19 @@ touch one table). `BETWEEN` / `IN` with computed operands are rewritten to compa
 `INSERT ... VALUES` takes constant expressions. SQLSTATEs `22012`, `42883`, `42804`.
 Coverage: `test_sql_expr`.
 
+**SELECT expressions (done).** Select items are expressions with `[AS] alias`; GROUP BY takes
+expressions, positions, and aliases; ORDER BY takes aliases and any expression, including
+aggregates and columns that are not selected. Plain single-table queries keep the
+column-at-a-time executor (GPU group-by fast path, LIMIT pushdown, aliases applied to its
+headers); everything else runs in the row pipeline that joins already used, now general:
+`planOutputs` turns select items and hidden ORDER BY keys into expressions, and for
+aggregate queries reduces rows to one group row of [keys..., distinct aggregate slots...]
+over which outputs (and HAVING) are evaluated; an expression over group keys is matched by
+its text (`(c0 % 2) * 10` with `GROUP BY c0 % 2`). A bare aggregate output still prints from
+its exact accumulator. Describe (pgwire) reports expression column names and types.
+Coverage: `test_sql_expr` (headers / types / describe, aggregates of and over expressions,
+GROUP BY forms, ORDER BY forms, DISTINCT, joins, COPY, transactions, errors) and psycopg 3.
+
 ---
 
 ## Known Issues / Next Work

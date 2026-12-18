@@ -136,6 +136,9 @@ The `mdb` CLI now has a one-shot SQL entrypoint:
 
 Supported query shape:
 - `SELECT c0, c1 FROM '/tmp/demo'`
+- select items may be expressions (see Expressions) with an optional `[AS] alias`:
+  `SELECT c0 * 2 AS dbl, c1 || '!', SUM(c2 * c3) / COUNT(*) FROM t`. Unaliased items are
+  named by their text (`c0 + c1`, `sum(c2)`); `*` can be combined with other items
 - optional `WHERE` boolean expression:
   - comparisons `=`, `!=` / `<>`, `<`, `<=`, `>`, `>=` on every column type
     (numeric literals for numeric columns, string literals for STRING columns;
@@ -282,13 +285,19 @@ Parameters and names:
   sql, &params)`, Postgres prepared statements). A bound value is an untyped literal: it is
   read as a number or a string according to the column it is compared with or assigned to
 - tables can be written as `'path'`, `name`, `"name"`, or `public.name`
-- `ORDER BY` may use columns that are not selected (plain projections)
+- `ORDER BY` accepts output aliases, positions, and expressions, including columns,
+  expressions, and aggregates that are not selected
+- `GROUP BY` accepts expressions, output positions (`GROUP BY 1`), and output aliases;
+  select items in a grouped query may be any expression of the group keys and aggregates
+  (`SELECT (c0 % 2) * 10, COUNT(*) ... GROUP BY c0 % 2`)
+- plain single-table queries run column-at-a-time (GPU group-by fast path, LIMIT pushdown);
+  queries using expressions, computed GROUP BY / ORDER BY, or HAVING run row-at-a-time
+  after the (still GPU-capable) WHERE scan
 
 Important limits:
 - table references are paths (relative to `--data-dir` in server mode), not catalog objects
 - columns are synthetic identifiers `c0`, `c1`, ...
-- outer joins, arithmetic expressions, subqueries, and CTEs are not supported
-- in aggregate / GROUP BY queries, `ORDER BY` keys must appear in the `SELECT` list
+- subqueries and CTEs are not supported
 - no `HAVING` yet
 
 Output is tab-separated with a header row; NULL cells print as `NULL`.
