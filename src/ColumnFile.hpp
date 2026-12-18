@@ -23,14 +23,17 @@ public:
     // Allocate a slot, write `val`, and return a 32-bit ID = (pageID<<16)|slotIdx
     uint32_t allocSlot(ValueType val);
 
-    // Read back a slot; returns std::nullopt if it was deleted/tombstoned
+    // Read back a slot; returns std::nullopt if it was deleted/tombstoned or is
+    // a NULL cell (kNullSlot), so legacy aggregations skip NULLs.
     std::optional<ValueType> fetchSlot(uint32_t id);
 
     // ── Typed API ────────────────────────────────────────────────────────────
     uint32_t             allocTypedSlot(const ColValue& val);
+    // kNullSlot reads as ColValue::Null(colType()).
     std::optional<ColValue> fetchTypedSlot(uint32_t id) const;
 
-    // Delete (tombstone) a slot, returning its space to the free-page list
+    // Delete (tombstone) a slot, returning its space to the free-page list.
+    // kNullSlot is a no-op.
     void deleteSlot(uint32_t id);
 
     // Persist any changes to the MasterPage (e.g. updated head-pointer)

@@ -68,6 +68,9 @@ T readScalar(const std::vector<uint8_t>& in, size_t& pos) {
     return value;
 }
 
+// Per-value flags byte (the first byte after the type tag; older WALs wrote 0).
+constexpr uint8_t kWalValueNull = 0x01;
+
 std::vector<uint8_t> encodeInsertPayload(uint32_t rowID, const std::vector<ColValue>& values) {
     std::vector<uint8_t> payload;
     appendScalar(payload, rowID);
@@ -77,9 +80,13 @@ std::vector<uint8_t> encodeInsertPayload(uint32_t rowID, const std::vector<ColVa
     for (const auto& value : values) {
         const uint8_t type = static_cast<uint8_t>(value.type);
         appendScalar(payload, type);
+        appendScalar(payload, uint8_t(value.null ? kWalValueNull : 0));  // flags
         appendScalar(payload, uint8_t(0));
         appendScalar(payload, uint8_t(0));
-        appendScalar(payload, uint8_t(0));
+        if (value.null) {
+            appendScalar(payload, uint32_t(0));
+            continue;
+        }
 
         uint32_t byteLen = 0;
         switch (value.type) {
@@ -120,10 +127,16 @@ Wal::Operation decodeInsert(uint64_t opID, const std::vector<uint8_t>& payload) 
     op.values.reserve(ncols);
     for (uint16_t i = 0; i < ncols; ++i) {
         const auto type = static_cast<ColType>(readScalar<uint8_t>(payload, pos));
-        pos += 3; // reserved
+        const uint8_t flags = readScalar<uint8_t>(payload, pos);
+        pos += 2; // reserved
         const uint32_t byteLen = readScalar<uint32_t>(payload, pos);
         if (pos + byteLen > payload.size())
             throw std::runtime_error("short WAL payload");
+        if (flags & kWalValueNull) {
+            if (byteLen != 0) throw std::runtime_error("bad WAL NULL length");
+            op.values.push_back(ColValue::Null(type));
+            continue;
+        }
         switch (type) {
             case ColType::UINT32: {
                 if (byteLen != 4) throw std::runtime_error("bad WAL uint32 length");

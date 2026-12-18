@@ -83,6 +83,8 @@ public:
     void setSyncCommit(bool on) { syncCommit_ = on; }
     bool syncCommit() const { return syncCommit_; }
     bool isLive(uint32_t rowID) const { return rowIndex_.isLive(rowID); }
+    // Live rows whose cell in `colIdx` is NULL (one pass over the in-memory row index).
+    size_t nullCount(uint16_t colIdx) const;
 
     // Scans / Aggregates
     std::vector<ValueType> materializeColumn(uint16_t colIdx);

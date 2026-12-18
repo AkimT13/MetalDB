@@ -152,6 +152,7 @@ VerifyReport verifyTable(const std::string& base) {
         ++liveRows;
         for (uint16_t c = 0; c < ncols; ++c) {
             const uint32_t slotID = slots[c];
+            if (slotID == kNullSlot) continue;  // NULL cell: nothing stored
             const uint16_t pid = ColumnFile::pageIdFromSlotId(slotID);
             const uint16_t idx = ColumnFile::slotIdxFromSlotId(slotID);
             const std::string where = "row " + std::to_string(rowID) + " c" + std::to_string(c);
@@ -277,8 +278,13 @@ std::vector<std::pair<std::string, std::string>> tableStats(const std::string& b
 
     std::vector<std::unordered_set<uint16_t>> pages(ncols);
     std::vector<uint64_t> liveStringBytes(ncols, 0);
+    std::vector<uint64_t> nulls(ncols, 0);
     t.rowIndexForEachLive([&](uint32_t, const std::vector<uint32_t>& slots) {
         for (uint16_t c = 0; c < ncols; ++c) {
+            if (slots[c] == kNullSlot) {
+                ++nulls[c];
+                continue;
+            }
             pages[c].insert(ColumnFile::pageIdFromSlotId(slots[c]));
             if (t.columnFile(c).colType() == ColType::STRING) {
                 const ColumnPage& p = t.columnFile(c).pageRef(ColumnFile::pageIdFromSlotId(slots[c]));
@@ -294,9 +300,10 @@ std::vector<std::pair<std::string, std::string>> tableStats(const std::string& b
         uint64_t capacity = 0;
         for (uint16_t pid : pages[c]) capacity += cf.pageRef(pid).capacity;
         char fill[32];
-        std::snprintf(fill, sizeof(fill), "%.1f%%", capacity ? 100.0 * t.rowCount() / capacity : 0.0);
+        std::snprintf(fill, sizeof(fill), "%.1f%%", capacity ? 100.0 * (t.rowCount() - nulls[c]) / capacity : 0.0);
         std::string line = std::string(sql::colTypeName(cf.colType())) + ", " + std::to_string(pages[c].size()) +
                            " pages, " + fill + " slot fill";
+        if (nulls[c]) line += ", " + std::to_string(nulls[c]) + " NULL";
         if (cf.colType() == ColType::STRING) {
             const uint64_t heap = cf.heapBytes();
             const uint64_t orphan = heap > liveStringBytes[c] ? heap - liveStringBytes[c] : 0;

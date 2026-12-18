@@ -659,13 +659,28 @@ with the scans forced onto the GPU path (on a Mac) and the CPU, and the concurre
 
 ---
 
+### NULL Support (in progress)
+
+**Storage (done).** A NULL cell is the reserved row-index slot ID `kNullSlot` (`0xFFFFFFFF`)
+with no value stored anywhere: no page or row-index format change, and no space used.
+`ColValue` carries a `null` flag (`ColValue::Null(type)`); WAL insert records mark NULLs in a
+per-value flags byte that older WALs always wrote as 0, so old logs replay unchanged.
+Every scan / aggregate skips NULLs: the legacy `fetchSlot` returns nullopt for them, and the
+direct page readers (materialization for the GPU kernels, zone-map min / max, the string
+GPU packer, verify, stats) skip the sentinel. `GroupBy::sumByKey`'s GPU path now aligns key
+and value arrays by row ID, since NULLs drop different rows from each. `Table::nullCount`,
+`mdb stats` reports NULLs per column, `mdb compact` preserves them.
+Coverage: `test_nulls` (fetch, WAL replay, checkpoint, delete / reinsert, scans and
+aggregates on CPU and the forced GPU path, group-by alignment, verify / stats / compact).
+
+---
+
 ## Known Issues / Next Work
 
 ### Next Logical Steps
 
 - GPU hash join (build / probe kernels; today the join step is CPU, only its scans use the GPU)
 - `HAVING`, arithmetic expressions
-- NULL support (per-page null bitmap)
 - TLS + SCRAM authentication for `pgserve`
 
 ### GPU Group By Performance

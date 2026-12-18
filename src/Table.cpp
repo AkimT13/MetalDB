@@ -59,7 +59,7 @@ std::vector<uint32_t> Table::whereBetween(uint16_t colIdx, ValueType lo, ValueTy
 
     rowIndex_.forEachLive([&](uint32_t rowID, const std::vector<uint32_t>& slots){
         uint32_t slotID = slots[colIdx];
-        // Use the public helper (or: uint16_t pid = uint16_t(slotID >> 16);)
+        if (slotID == kNullSlot) return;  // NULL matches no range
         uint16_t pid = ColumnFile::pageIdFromSlotId(slotID);
 
         auto it = cache.find(pid);
@@ -327,13 +327,15 @@ void Table::ensureCapacity(const std::vector<std::vector<ColValue>>& inserts, si
     uint64_t pagesNeeded = 0;
     for (size_t c = 0; c < cols_.size(); ++c) {
         const uint64_t free = cols_[c].freeSlots() + freedPerColumn;
-        if (inserts.size() > free) {
+        uint64_t stored = 0;  // NULL cells take no slot
+        for (const auto& row : inserts) stored += row[c].null ? 0 : 1;
+        if (stored > free) {
             const uint64_t perPage = cols_[c].slotsPerPage();
-            pagesNeeded += (inserts.size() - free + perPage - 1) / perPage;
+            pagesNeeded += (stored - free + perPage - 1) / perPage;
         }
         if (cols_[c].colType() == ColType::STRING) {
             uint64_t bytes = cols_[c].heapBytes();
-            for (const auto& row : inserts) bytes += row[c].str.size();
+            for (const auto& row : inserts) bytes += row[c].null ? 0 : row[c].str.size();
             if (bytes > UINT32_MAX)
                 throw std::runtime_error("string heap is full: 4 GiB per-column limit (run `mdb compact`)");
         }
@@ -408,10 +410,16 @@ void Table::deleteRow(uint32_t rowID) {
 uint32_t Table::insertTypedRowInternal(const std::vector<ColValue>& values, uint32_t expectedRowID) {
     std::vector<uint32_t> slots(values.size());
     for (size_t c = 0; c < values.size(); ++c)
-        slots[c] = cols_[c].allocTypedSlot(values[c]);
+        slots[c] = values[c].null ? kNullSlot : cols_[c].allocTypedSlot(values[c]);
     const uint32_t rowID = rowIndex_.appendRow(slots);
     assert(rowID == expectedRowID);
     return rowID;
+}
+
+size_t Table::nullCount(uint16_t colIdx) const {
+    size_t n = 0;
+    rowIndex_.forEachLive([&](uint32_t, const std::vector<uint32_t>& slots) { n += slots[colIdx] == kNullSlot; });
+    return n;
 }
 
 void Table::deleteRowInternal(uint32_t rowID) {
@@ -490,6 +498,7 @@ Table::Materialized Table::materializeColumnWithRowIDs(uint16_t colIdx) {
 
     rowIndex_.forEachLive([&](uint32_t rowID, const std::vector<uint32_t>& slots) {
         uint32_t slotID  = slots[colIdx];
+        if (slotID == kNullSlot) return;  // NULL cells are not materialized
         uint16_t pid     = ColumnFile::pageIdFromSlotId(slotID);
         uint16_t slotIdx = ColumnFile::slotIdxFromSlotId(slotID);
         if (pid != lastPid) { lastPage = &col.pageRef(pid); lastPid = pid; }
@@ -538,6 +547,7 @@ ValueType Table::minColumn(uint16_t colIdx) {
     // Collect distinct page IDs touched by live rows, then take min of page zone-map mins.
     std::unordered_map<uint16_t, std::pair<ValueType,ValueType>> cache;
     rowIndex_.forEachLive([&](uint32_t /*rowID*/, const std::vector<uint32_t>& slots){
+        if (slots[colIdx] == kNullSlot) return;
         uint16_t pid = ColumnFile::pageIdFromSlotId(slots[colIdx]);
         if (cache.find(pid) == cache.end())
             cache.emplace(pid, cols_[colIdx].zoneMap(pid));
@@ -552,6 +562,7 @@ ValueType Table::maxColumn(uint16_t colIdx) {
     assert(colIdx < cols_.size());
     std::unordered_map<uint16_t, std::pair<ValueType,ValueType>> cache;
     rowIndex_.forEachLive([&](uint32_t /*rowID*/, const std::vector<uint32_t>& slots){
+        if (slots[colIdx] == kNullSlot) return;
         uint16_t pid = ColumnFile::pageIdFromSlotId(slots[colIdx]);
         if (cache.find(pid) == cache.end())
             cache.emplace(pid, cols_[colIdx].zoneMap(pid));
@@ -572,6 +583,7 @@ std::vector<uint32_t> Table::scanEqualsString(uint16_t colIdx, const std::string
         std::vector<uint32_t> slotIDs, liveRowIDs;
         slotIDs.reserve(n); liveRowIDs.reserve(n);
         rowIndex_.forEachLive([&](uint32_t rowID, const std::vector<uint32_t>& slots) {
+            if (slots[colIdx] == kNullSlot) return;  // NULL equals nothing
             slotIDs.push_back(slots[colIdx]);
             liveRowIDs.push_back(rowID);
         });
@@ -590,7 +602,7 @@ std::vector<uint32_t> Table::scanEqualsString(uint16_t colIdx, const std::string
     std::vector<uint32_t> rowIDs;
     rowIndex_.forEachLive([&](uint32_t rowID, const std::vector<uint32_t>& slots) {
         auto cv = cols_[colIdx].fetchTypedSlot(slots[colIdx]);
-        if (cv && cv->type == ColType::STRING && cv->str == needle)
+        if (cv && !cv->null && cv->type == ColType::STRING && cv->str == needle)
             rowIDs.push_back(rowID);
     });
     return rowIDs;

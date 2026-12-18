@@ -227,7 +227,7 @@ private:
         table_.rowIndexForEachLive([&](uint32_t rowID, const std::vector<uint32_t>& slots) {
             auto a = lf.fetchTypedSlot(slots[e.column.index]);
             auto b = rf.fetchTypedSlot(slots[e.rhs.index]);
-            if (a && b && applyOp(e.op, compareValues(*a, *b))) out.push_back(rowID);
+            if (a && b && !a->null && !b->null && applyOp(e.op, compareValues(*a, *b))) out.push_back(rowID);
         });
         return out;
     }
@@ -355,7 +355,7 @@ private:
         const ColumnFile& cf = table_.columnFile(col);
         table_.rowIndexForEachLive([&](uint32_t rowID, const std::vector<uint32_t>& slots) {
             auto v = cf.fetchTypedSlot(slots[col]);
-            if (v && pred(*v)) out.push_back(rowID);
+            if (v && !v->null && pred(*v)) out.push_back(rowID);
         });
         return out;
     }

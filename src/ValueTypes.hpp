@@ -30,10 +30,22 @@ inline uint16_t colValueBytes(ColType t) {
 }
 
 // ── Tagged value at the API boundary ─────────────────────────────────────────
+// Row-index slot ID of a NULL cell: no value is stored for it. Never a real slot,
+// since a page holds far fewer than 0xFFFF values.
+static constexpr uint32_t kNullSlot = 0xFFFFFFFFu;
+
 struct ColValue {
     ColType type = ColType::UINT32;
     union { uint32_t u32; int64_t i64; float f32; double f64; };
     std::string str;  // only used when type == STRING
+    bool null = false;  // SQL NULL (the payload is meaningless); `type` is the column's type
+
+    static ColValue Null(ColType t) {
+        ColValue v;
+        v.type = t;
+        v.null = true;
+        return v;
+    }
 
     ColValue() : type(ColType::UINT32), u32(0) {}
     explicit ColValue(uint32_t v)    : type(ColType::UINT32), u32(v) {}
@@ -66,17 +78,23 @@ struct ColValue {
         return 0;
     }
 
+    // Ordering / equality used for sorting and grouping (not SQL comparison
+    // semantics): NULL equals NULL and sorts after every value, as in PostgreSQL's
+    // default ORDER BY ... ASC NULLS LAST.
     bool operator==(const ColValue& o) const {
+        if (null || o.null) return null == o.null;
         if (type == ColType::STRING || o.type == ColType::STRING)
             return type == o.type && str == o.str;
         return toDouble() == o.toDouble();
     }
     bool operator< (const ColValue& o) const {
+        if (null || o.null) return !null && o.null;
         if (type == ColType::STRING && o.type == ColType::STRING)
             return str < o.str;
         return toDouble() < o.toDouble();
     }
     bool operator> (const ColValue& o) const {
+        if (null || o.null) return null && !o.null;
         if (type == ColType::STRING && o.type == ColType::STRING)
             return str > o.str;
         return toDouble() > o.toDouble();

@@ -242,6 +242,7 @@ uint32_t ColumnFile::allocSlot(ValueType val) {
 }
 
 std::optional<ValueType> ColumnFile::fetchSlot(uint32_t id) {
+    if (id == kNullSlot) return std::nullopt;
     auto cv = fetchTypedSlot(id);
     if (!cv) return std::nullopt;
     return cv->asU32();
@@ -340,6 +341,7 @@ const ColumnPage& ColumnFile::pageRef(uint16_t pid) const {
 }
 
 std::optional<ColValue> ColumnFile::fetchTypedSlot(uint32_t id) const {
+    if (id == kNullSlot) return ColValue::Null(colType_);
     const uint16_t pid  = pageIdFromSlotId(id);
     const uint16_t slot = slotIdxFromSlotId(id);
     const ColumnPage& page = pageRef(pid);  // no copy — reference into cache
@@ -365,6 +367,7 @@ std::optional<ColValue> ColumnFile::fetchTypedSlot(uint32_t id) const {
 }
 
 void ColumnFile::deleteSlot(uint32_t id) {
+    if (id == kNullSlot) return;
     const uint16_t pid  = pageIdFromSlotId(id);
     const uint16_t slot = slotIdxFromSlotId(id);
     ColumnPage& page = cachedPage(pid);

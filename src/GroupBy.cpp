@@ -65,12 +65,27 @@ GroupBy::sumByKey(Table& t, uint16_t keyCol, uint16_t valCol,
     const size_t n = mk.values.size();
 
     if (useGPU && n >= gpuThreshold && metalIsAvailable()) {
-        auto mv = t.materializeColumn(valCol);
-        if (mv.size() == n) {
-            std::unordered_map<uint32_t, uint64_t> cnt, sum;
-            if (gpuGroupByCountSum(mk.values, mv, chooseBuckets(n), cnt, sum))
-                return sum;
+        // Key and value arrays must line up row for row: rows where either cell is
+        // NULL are absent from one of the materializations, so keep only rows
+        // present in both (row IDs come out ascending).
+        auto mv = t.materializeColumnWithRowIDs(valCol);
+        std::vector<uint32_t> keys, vals;
+        if (mk.rowIDs == mv.rowIDs) {
+            keys = std::move(mk.values);
+            vals = std::move(mv.values);
+        } else {
+            for (size_t i = 0, j = 0; i < mk.rowIDs.size() && j < mv.rowIDs.size();) {
+                if (mk.rowIDs[i] < mv.rowIDs[j]) ++i;
+                else if (mv.rowIDs[j] < mk.rowIDs[i]) ++j;
+                else {
+                    keys.push_back(mk.values[i++]);
+                    vals.push_back(mv.values[j++]);
+                }
+            }
         }
+        std::unordered_map<uint32_t, uint64_t> cnt, sum;
+        if (gpuGroupByCountSum(keys, vals, chooseBuckets(keys.size()), cnt, sum))
+            return sum;
     }
 
     // CPU fallback
