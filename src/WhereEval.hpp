@@ -8,6 +8,7 @@
 // set algebra (intersect / union / complement).
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,8 +32,11 @@ void validateWhere(const std::vector<ColType>& types, const WhereExpr& expr);
 std::vector<uint32_t> evaluateWhere(Table& table, const WhereExpr& expr,
                                     std::vector<std::string>* trace = nullptr);
 
-// Evaluates `expr` against one in-memory row (a transaction's pending insert).
-// Same comparison semantics as evaluateWhere; `expr` must already be validated.
+// Evaluates `expr` against one in-memory row (a transaction's pending insert, a
+// joined row) with SQL three-valued logic: nullopt means UNKNOWN (a NULL was
+// involved). Same comparison semantics as evaluateWhere; `expr` must be validated.
+std::optional<bool> rowEval(const WhereExpr& expr, const std::vector<ColValue>& row);
+// True only when rowEval is TRUE (what WHERE keeps).
 bool rowMatches(const WhereExpr& expr, const std::vector<ColValue>& row);
 
 // Renders the expression back to SQL-ish text (EXPLAIN / error messages).

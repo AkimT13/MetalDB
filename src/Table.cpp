@@ -422,6 +422,14 @@ size_t Table::nullCount(uint16_t colIdx) const {
     return n;
 }
 
+std::vector<uint32_t> Table::nullRowIDs(uint16_t colIdx) const {
+    std::vector<uint32_t> ids;
+    rowIndex_.forEachLive([&](uint32_t rowID, const std::vector<uint32_t>& slots) {
+        if (slots[colIdx] == kNullSlot) ids.push_back(rowID);
+    });
+    return ids;
+}
+
 void Table::deleteRowInternal(uint32_t rowID) {
     auto slotsOpt = rowIndex_.fetch(rowID);
     if (!slotsOpt) return;

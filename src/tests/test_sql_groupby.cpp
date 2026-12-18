@@ -195,8 +195,10 @@ int main() {
     {
         auto r = query(e, "SELECT c0, count(*)" + from + " WHERE c1 > 4000000 GROUP BY c0");
         assert(r.empty());
-        r = query(e, "SELECT count(*), sum(c1), min(c1), avg(c1)" + from + " WHERE c1 > 4000000");
-        assert((r == Rows{{"0", "0", "", ""}}));
+        // SUM / MIN / AVG over no values are NULL (as in PostgreSQL); COUNT is 0.
+        auto full = executeMiniSQL(e, "SELECT count(*), sum(c1), min(c1), avg(c1)" + from + " WHERE c1 > 4000000");
+        assert((full.rows == Rows{{"0", "", "", ""}}));
+        assert(!full.isNull(0, 0) && full.isNull(0, 1) && full.isNull(0, 2) && full.isNull(0, 3));
     }
 
     cleanup();

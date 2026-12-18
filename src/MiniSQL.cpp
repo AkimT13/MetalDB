@@ -135,6 +135,7 @@ std::string formatInt128(__int128 v) {
 }
 
 std::string formatColValue(const ColValue& value) {
+    if (value.null) return "";
     switch (value.type) {
         case ColType::UINT32: return std::to_string(value.u32);
         case ColType::INT64: return std::to_string(value.i64);
@@ -144,6 +145,21 @@ std::string formatColValue(const ColValue& value) {
     }
     return "";
 }
+
+// One output row: cell texts plus which cells are NULL.
+struct RowBuilder {
+    std::vector<std::string> cells;
+    std::vector<bool> nulls;
+    void add(const ColValue& v) {
+        cells.push_back(formatColValue(v));
+        nulls.push_back(v.null);
+    }
+    void add(std::optional<std::string> text) {
+        nulls.push_back(!text);
+        cells.push_back(text ? std::move(*text) : std::string());
+    }
+    void addTo(MiniSQLResult& r) { r.addRow(std::move(cells), std::move(nulls)); }
+};
 
 // ── aggregates ───────────────────────────────────────────────────────────────
 
@@ -156,6 +172,7 @@ struct AggregateState {
     bool hasValue = false;
 
     void add(const ColValue& v) {
+        if (v.null) return;  // aggregates ignore NULLs
         if (!hasValue) {
             min = v;
             max = v;
@@ -203,20 +220,24 @@ ColType inputType(const std::vector<ColType>& types, const SelectItem& item) {
     return item.kind == SelectItem::Kind::CountStar ? ColType::INT64 : types.at(item.column.index);
 }
 
-std::string formatAggregate(ColType input, const SelectItem& item, const AggregateState& state) {
+// nullopt is SQL NULL: SUM / MIN / MAX / AVG over no non-NULL values.
+std::optional<std::string> formatAggregate(ColType input, const SelectItem& item, const AggregateState& state) {
     switch (item.kind) {
         case SelectItem::Kind::CountStar:
         case SelectItem::Kind::Count:
             return std::to_string(state.count);
         case SelectItem::Kind::Sum:
+            if (!state.hasValue) return std::nullopt;
             if (isIntegral(input)) return formatInt128(state.intSum);
             return formatDouble(static_cast<double>(state.floatSum));
         case SelectItem::Kind::Min:
-            return state.hasValue ? formatColValue(state.min) : "";
+            if (!state.hasValue) return std::nullopt;
+            return formatColValue(state.min);
         case SelectItem::Kind::Max:
-            return state.hasValue ? formatColValue(state.max) : "";
+            if (!state.hasValue) return std::nullopt;
+            return formatColValue(state.max);
         case SelectItem::Kind::Avg: {
-            if (state.count == 0) return "";
+            if (state.count == 0) return std::nullopt;
             const long double total = static_cast<long double>(state.intSum) + state.floatSum;
             return formatDouble(static_cast<double>(total / static_cast<long double>(state.count)));
         }
@@ -370,8 +391,7 @@ MiniSQLResult executeProjectionQuery(Table& table, const ParsedQuery& query) {
           (query.orderBy.empty() && query.hasLimit ? " (LIMIT pushed down)" : ""));
     result.rows.reserve(end - begin);
     for (size_t i = begin; i < end; ++i) {
-        std::vector<std::string> outRow;
-        outRow.reserve(cols.size());
+        RowBuilder out;
         bool ok = true;
         for (uint16_t c : cols) {
             auto v = cellOf(table, rowIDs[i], c);
@@ -379,9 +399,9 @@ MiniSQLResult executeProjectionQuery(Table& table, const ParsedQuery& query) {
                 ok = false;
                 break;
             }
-            outRow.push_back(formatColValue(*v));
+            out.add(*v);
         }
-        if (ok) result.rows.push_back(std::move(outRow));
+        if (ok) out.addTo(result);
     }
     return result;
 }
@@ -392,7 +412,7 @@ template <class Cell>
 MiniSQLResult aggregateRows(size_t n, Cell cell, const std::vector<ColType>& types, const ParsedQuery& query) {
     trace("Aggregate: scalar over " + std::to_string(n) + " rows");
     MiniSQLResult result;
-    std::vector<std::string> row;
+    RowBuilder row;
     for (const auto& item : query.selectItems) {
         AggregateState state;
         if (item.kind == SelectItem::Kind::CountStar) {
@@ -404,9 +424,9 @@ MiniSQLResult aggregateRows(size_t n, Cell cell, const std::vector<ColType>& typ
         const ColType in = inputType(types, item);
         result.headers.push_back(item.header());
         result.types.push_back(aggregateType(in, item));
-        row.push_back(formatAggregate(in, item, state));
+        row.add(formatAggregate(in, item, state));
     }
-    result.rows.push_back(std::move(row));
+    row.addTo(result);
     return result;
 }
 
@@ -437,6 +457,13 @@ bool tryFastGroupBy(Engine& engine, Table& table, const ParsedQuery& query,
     if (g_changes && g_changes->hasChanges()) return false;  // must see pending rows: generic path
     const uint16_t keyCol = keys[0].index;
     if (table.columnFile(keyCol).colType() != ColType::UINT32) return false;
+    // The kernels skip NULL cells: a NULL key group, COUNT(c) / AVG over NULL values
+    // need the generic path.
+    if (table.nullCount(keyCol) > 0) return false;
+    for (const auto& item : query.selectItems)
+        if (item.kind != SelectItem::Kind::CountStar && item.kind != SelectItem::Kind::Column &&
+            table.nullCount(item.column.index) > 0)
+            return false;
     for (const auto& item : query.selectItems) {
         switch (item.kind) {
             case SelectItem::Kind::Column:
@@ -510,7 +537,12 @@ MiniSQLResult groupRows(size_t n, Cell cell, const std::vector<ColType>& types, 
                 break;
             }
             key[k] = std::move(*v);
-            // Self-delimiting encoding: type tag + fixed-width bytes, or length-prefixed string.
+            // Self-delimiting encoding: type tag + fixed-width bytes, or length-prefixed
+            // string; NULLs (all one group) get their own tag.
+            if (key[k].null) {
+                encoded.push_back('\x7f');
+                continue;
+            }
             encoded.push_back(static_cast<char>(key[k].type));
             if (key[k].type == ColType::STRING) {
                 const uint32_t len = static_cast<uint32_t>(key[k].str.size());
@@ -552,18 +584,18 @@ MiniSQLResult groupRows(size_t n, Cell cell, const std::vector<ColType>& types, 
 
     setGroupedHeaders(types, query, result);
     for (const auto& g : groups) {
-        std::vector<std::string> row;
+        RowBuilder row;
         for (size_t i = 0; i < query.selectItems.size(); ++i) {
             const auto& item = query.selectItems[i];
             if (item.isAggregate()) {
-                row.push_back(formatAggregate(inputType(types, item), item, g.aggs[i]));
+                row.add(formatAggregate(inputType(types, item), item, g.aggs[i]));
             } else {
                 size_t k = 0;
                 while (keys[k].index != item.column.index) ++k;
-                row.push_back(formatColValue(g.key[k]));
+                row.add(g.key[k]);
             }
         }
-        result.rows.push_back(std::move(row));
+        row.addTo(result);
     }
     return result;
 }
@@ -685,6 +717,7 @@ void applyOrderAndLimit(const ParsedQuery& query, MiniSQLResult& result,
             size_t idx;
             bool numeric;
             bool descending;
+            bool nullsFirst;
         };
         std::vector<ResolvedKey> keys;
         for (const auto& key : query.orderBy) {
@@ -699,12 +732,13 @@ void applyOrderAndLimit(const ParsedQuery& query, MiniSQLResult& result,
                     throw std::invalid_argument("ORDER BY " + key.header + " must appear in the SELECT list");
                 idx = static_cast<size_t>(it - result.headers.begin());
             }
-            keys.push_back({idx, result.types[idx] != ColType::STRING, key.descending});
+            // PostgreSQL default: NULLs sort as if larger than every value (last for
+            // ASC, first for DESC) unless NULLS FIRST / LAST says otherwise.
+            const bool nullsFirst = key.nulls == 1 || (key.nulls == 0 && key.descending);
+            keys.push_back({idx, result.types[idx] != ColType::STRING, key.descending, nullsFirst});
         }
 
-        // Empty cells (e.g. MIN over no rows) sort before any value.
         auto compareCell = [](const std::string& a, const std::string& b, bool numeric) -> int {
-            if (a.empty() || b.empty()) return a.empty() == b.empty() ? 0 : (a.empty() ? -1 : 1);
             if (numeric) {
                 const long double x = std::strtold(a.c_str(), nullptr);
                 const long double y = std::strtold(b.c_str(), nullptr);
@@ -712,15 +746,32 @@ void applyOrderAndLimit(const ParsedQuery& query, MiniSQLResult& result,
             }
             return a.compare(b) < 0 ? -1 : (a == b ? 0 : 1);
         };
-        std::stable_sort(result.rows.begin(), result.rows.end(),
-                         [&](const std::vector<std::string>& lhs, const std::vector<std::string>& rhs) {
-                             for (const auto& key : keys) {
-                                 int cmp = compareCell(lhs[key.idx], rhs[key.idx], key.numeric);
-                                 if (key.descending) cmp = -cmp;
-                                 if (cmp != 0) return cmp < 0;
-                             }
-                             return false;
-                         });
+        // Sort a permutation so rows and their NULL marks move together.
+        std::vector<size_t> order(result.rows.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](size_t l, size_t r) {
+            for (const auto& key : keys) {
+                const bool ln = result.isNull(l, key.idx), rn = result.isNull(r, key.idx);
+                if (ln || rn) {
+                    if (ln == rn) continue;
+                    return ln == key.nullsFirst;
+                }
+                int cmp = compareCell(result.rows[l][key.idx], result.rows[r][key.idx], key.numeric);
+                if (key.descending) cmp = -cmp;
+                if (cmp != 0) return cmp < 0;
+            }
+            return false;
+        });
+        std::vector<std::vector<std::string>> rows;
+        std::vector<std::vector<bool>> nulls;
+        rows.reserve(order.size());
+        if (!result.nulls.empty()) nulls.reserve(order.size());
+        for (size_t i : order) {
+            rows.push_back(std::move(result.rows[i]));
+            if (!result.nulls.empty()) nulls.push_back(i < result.nulls.size() ? std::move(result.nulls[i]) : std::vector<bool>{});
+        }
+        result.rows = std::move(rows);
+        result.nulls = std::move(nulls);
     }
 
     if (!limitAlreadyApplied && (query.hasLimit || query.offset > 0)) {
@@ -729,6 +780,10 @@ void applyOrderAndLimit(const ParsedQuery& query, MiniSQLResult& result,
         if (query.hasLimit) end = static_cast<size_t>(std::min<uint64_t>(begin + query.limit, end));
         result.rows = std::vector<std::vector<std::string>>(result.rows.begin() + begin,
                                                             result.rows.begin() + end);
+        if (!result.nulls.empty()) {
+            result.nulls.resize(std::max(result.nulls.size(), end));
+            result.nulls = std::vector<std::vector<bool>>(result.nulls.begin() + begin, result.nulls.begin() + end);
+        }
     }
 }
 
@@ -1016,6 +1071,7 @@ bool encodeJoinKey(const std::vector<ColValue>& row, const std::vector<uint16_t>
     out.clear();
     for (uint16_t c : cols) {
         const ColValue& v = row[c];
+        if (v.null) return false;  // NULL joins nothing
         switch (v.type) {
             case ColType::UINT32:
             case ColType::INT64: {
@@ -1141,10 +1197,9 @@ MiniSQLResult executeJoinSelect(Engine& engine, const ParsedQuery& query) {
         trace("Project: " + std::to_string(visible) + " column(s) over " + std::to_string(rows.size()) + " rows");
         result.rows.reserve(rows.size());
         for (const auto& r : rows) {
-            std::vector<std::string> out;
-            out.reserve(cols.size());
-            for (uint16_t c : cols) out.push_back(formatColValue(r[c]));
-            result.rows.push_back(std::move(out));
+            RowBuilder out;
+            for (uint16_t c : cols) out.add(r[c]);
+            out.addTo(result);
         }
         if (!q.orderBy.empty())
             trace("Sort: " + std::to_string(q.orderBy.size()) + " key(s), " + std::to_string(result.rows.size()) + " rows");
@@ -1152,6 +1207,8 @@ MiniSQLResult executeJoinSelect(Engine& engine, const ParsedQuery& query) {
         result.headers.resize(visible);
         result.types.resize(visible);
         for (auto& row : result.rows) row.resize(visible);
+        for (auto& row : result.nulls)
+            if (row.size() > visible) row.resize(visible);
         return result;
     }
     if (!q.orderBy.empty())
@@ -1240,6 +1297,8 @@ MiniSQLResult executeSelect(Engine& engine, const ParsedQuery& query) {
             result.headers.resize(visible);
             result.types.resize(visible);
             for (auto& row : result.rows) row.resize(visible);
+        for (auto& row : result.nulls)
+            if (row.size() > visible) row.resize(visible);
             return result;
         }
     }

@@ -530,6 +530,13 @@ private:
         auto leaf = std::make_shared<WhereExpr>();
         leaf->column = parseColumn(expect(TokenKind::Identifier, "predicate column"));
 
+        if (matchKeyword("IS")) {
+            leaf->kind = WhereExpr::Kind::IsNull;
+            leaf->negated = matchKeyword("NOT");
+            expectKeyword("NULL");
+            return leaf;
+        }
+
         const bool negated = matchKeyword("NOT");
         if (matchKeyword("BETWEEN")) {
             leaf->kind = WhereExpr::Kind::Between;
@@ -561,7 +568,7 @@ private:
                 throw std::invalid_argument("expected comparison operator, BETWEEN, or IN");
         }
         ++pos_;
-        if (peek().kind == TokenKind::Identifier) {  // column <op> column
+        if (peek().kind == TokenKind::Identifier && !isKeyword("NULL")) {  // column <op> column
             leaf->kind = WhereExpr::Kind::ColumnCompare;
             leaf->rhs = parseColumn(tokens_[pos_++]);
             return leaf;
@@ -644,6 +651,11 @@ private:
         }
         if (matchKeyword("DESC")) key.descending = true;
         else (void)matchKeyword("ASC");
+        if (matchKeyword("NULLS")) {
+            if (matchKeyword("FIRST")) key.nulls = 1;
+            else if (matchKeyword("LAST")) key.nulls = 2;
+            else throw std::invalid_argument("expected FIRST or LAST after NULLS");
+        }
         return key;
     }
 
@@ -669,8 +681,9 @@ private:
     }
 
     Token expectLiteral(const char* where) {
+        if (matchKeyword("NULL")) return {TokenKind::Null, "NULL"};
         if (peek().kind != TokenKind::Number && peek().kind != TokenKind::String &&
-            peek().kind != TokenKind::Untyped)
+            peek().kind != TokenKind::Untyped && peek().kind != TokenKind::Null)
             throw std::invalid_argument(std::string("expected numeric or string literal ") + where);
         return tokens_[pos_++];
     }

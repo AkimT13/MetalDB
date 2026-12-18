@@ -85,6 +85,7 @@ public:
     bool isLive(uint32_t rowID) const { return rowIndex_.isLive(rowID); }
     // Live rows whose cell in `colIdx` is NULL (one pass over the in-memory row index).
     size_t nullCount(uint16_t colIdx) const;
+    std::vector<uint32_t> nullRowIDs(uint16_t colIdx) const;  // ascending
 
     // Scans / Aggregates
     std::vector<ValueType> materializeColumn(uint16_t colIdx);

@@ -673,6 +673,21 @@ and value arrays by row ID, since NULLs drop different rows from each. `Table::n
 Coverage: `test_nulls` (fetch, WAL replay, checkpoint, delete / reinsert, scans and
 aggregates on CPU and the forced GPU path, group-by alignment, verify / stats / compact).
 
+**SQL (done).** `NULL` literal in `INSERT` / `UPDATE`; `IS [NOT] NULL`; three-valued WHERE
+logic. The table evaluator computes each node's TRUE row set, plus its UNKNOWN set only
+when an enclosing `NOT` needs it, so NULL-free predicates cost nothing extra; `!=` now
+excludes NULL rows; comparing with the `NULL` literal is never TRUE; `IN (..., NULL)` follows
+PostgreSQL. The row-wise evaluator (`rowEval`, used for pending transaction rows and joined
+rows) returns TRUE / FALSE / UNKNOWN. Aggregates ignore NULLs, and `SUM` / `MIN` / `MAX` /
+`AVG` over no values now return NULL (previously `SUM` returned 0 and the others an empty
+string). NULL group keys form one group; `ORDER BY` puts NULLs last for ASC / first for DESC,
+with `NULLS FIRST | LAST`; NULL join keys never match. The GPU group-by fast path is skipped
+when a column it reads holds NULLs. `MiniSQLResult` gained a row-aligned NULL mask
+(`nulls`, `isNull`, `addRow`) that ORDER BY / LIMIT keep aligned with the rows.
+Coverage: `test_sql_nulls`, including 300 random predicate trees over NULL-heavy columns
+checked against an independent three-valued reference (on the CPU and the forced GPU scan
+path); reverting NOT to two-valued logic makes it fail.
+
 ---
 
 ## Known Issues / Next Work

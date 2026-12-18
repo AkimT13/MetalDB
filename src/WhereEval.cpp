@@ -6,6 +6,8 @@
 #include <cctype>
 #include <cstdlib>
 #include <limits>
+#include <optional>
+#include <unordered_map>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -121,6 +123,7 @@ const char* opText(WhereExpr::Op op) {
 
 std::string literalText(const Token& t) {
     if (t.kind == TokenKind::Number) return t.text;
+    if (t.kind == TokenKind::Null) return "NULL";
     std::string out = "'";
     for (char ch : t.text) {
         if (ch == '\'') out += "''";
@@ -184,40 +187,84 @@ class Evaluator {
 public:
     Evaluator(Table& table, std::vector<std::string>* trace) : table_(table), trace_(trace) {}
 
-    std::vector<uint32_t> eval(const WhereExpr& e) {
+    std::vector<uint32_t> eval(const WhereExpr& e) { return evalTU(e, false).t; }
+
+private:
+    // Three-valued logic: the rows where `e` is TRUE, and (only when an enclosing
+    // NOT needs it) the rows where it is UNKNOWN because of NULLs. WHERE keeps the
+    // TRUE rows; NOT turns UNKNOWN into UNKNOWN, so NOT (c = 1) skips NULL rows.
+    struct TU {
+        std::vector<uint32_t> t, u;
+    };
+
+    TU evalTU(const WhereExpr& e, bool wantU) {
         switch (e.kind) {
             case WhereExpr::Kind::And: {
-                std::vector<uint32_t> acc;
+                TU acc;
+                std::vector<uint32_t> notFalse;  // T ∪ U of every child so far
                 bool first = true;
                 for (const auto& child : e.children) {
-                    auto ids = eval(*child);
-                    acc = first ? std::move(ids) : Table::intersectRowIDs(acc, ids);
+                    TU r = evalTU(*child, wantU);
+                    if (wantU) {
+                        auto nf = Table::unionRowIDs(r.t, r.u);
+                        notFalse = first ? std::move(nf) : Table::intersectRowIDs(notFalse, nf);
+                    }
+                    acc.t = first ? std::move(r.t) : Table::intersectRowIDs(acc.t, r.t);
                     first = false;
-                    if (acc.empty()) break;  // short-circuit
+                    if (!wantU && acc.t.empty()) break;  // short-circuit
                 }
+                if (wantU) acc.u = difference(notFalse, acc.t);
                 return acc;
             }
             case WhereExpr::Kind::Or: {
-                std::vector<uint32_t> acc;
-                for (const auto& child : e.children) acc = Table::unionRowIDs(acc, eval(*child));
+                TU acc;
+                for (const auto& child : e.children) {
+                    TU r = evalTU(*child, wantU);
+                    acc.t = Table::unionRowIDs(acc.t, r.t);
+                    if (wantU) acc.u = Table::unionRowIDs(acc.u, r.u);
+                }
+                if (wantU) acc.u = difference(acc.u, acc.t);
                 return acc;
             }
             case WhereExpr::Kind::Not: {
-                const auto inner = eval(*e.children.front());
-                note("NOT: complement against all live rows");
-                return difference(allLive(), inner);
+                TU inner = evalTU(*e.children.front(), true);
+                note("NOT: complement against all live rows, minus rows where the operand is NULL / unknown");
+                TU out;
+                out.t = difference(difference(allLive(), inner.t), inner.u);
+                if (wantU) out.u = std::move(inner.u);
+                return out;
             }
-            case WhereExpr::Kind::Compare:
-            case WhereExpr::Kind::Between:
-            case WhereExpr::Kind::In:
-                return evalLeaf(e);
-            case WhereExpr::Kind::ColumnCompare:
-                return evalColumnCompare(e);
+            default:
+                break;
         }
-        return {};
+        TU out;
+        out.t = evalLeaf(e);
+        if (wantU) out.u = leafUnknown(e, out.t);
+        return out;
     }
 
-private:
+    static bool hasNullLiteral(const WhereExpr& e) {
+        for (const auto& lit : e.literals)
+            if (lit.kind == TokenKind::Null) return true;
+        return false;
+    }
+
+    // Rows where a leaf is UNKNOWN: its column (or either column) is NULL, or it
+    // compares with a NULL literal.
+    std::vector<uint32_t> leafUnknown(const WhereExpr& e, const std::vector<uint32_t>& t) {
+        if (e.kind == WhereExpr::Kind::IsNull) return {};
+        if (hasNullLiteral(e)) return difference(allLive(), t);
+        auto u = nullRows(e.column.index);
+        if (e.kind == WhereExpr::Kind::ColumnCompare) u = Table::unionRowIDs(u, nullRows(e.rhs.index));
+        return u;
+    }
+
+    const std::vector<uint32_t>& nullRows(uint16_t col) {
+        auto it = nullRows_.find(col);
+        if (it == nullRows_.end()) it = nullRows_.emplace(col, table_.nullRowIDs(col)).first;
+        return it->second;
+    }
+
     // column <op> column: one CPU pass fetching both cells of every live row.
     std::vector<uint32_t> evalColumnCompare(const WhereExpr& e) {
         note(whereToString(e) + ": CPU scan comparing two columns");
@@ -233,6 +280,25 @@ private:
     }
 
     std::vector<uint32_t> evalLeaf(const WhereExpr& e) {
+        if (e.kind == WhereExpr::Kind::ColumnCompare) return evalColumnCompare(e);
+        if (e.kind == WhereExpr::Kind::IsNull) {
+            note(whereToString(e) + ": row-index scan for NULL slots");
+            const auto& nulls = nullRows(e.column.index);
+            return e.negated ? difference(allLive(), nulls) : nulls;
+        }
+        if (hasNullLiteral(e)) {
+            // Comparing with NULL is never TRUE; IN keeps its non-NULL members.
+            if (e.kind != WhereExpr::Kind::In) {
+                note(whereToString(e) + ": comparison with NULL is never true, no scan");
+                return {};
+            }
+            WhereExpr rest = e;
+            rest.literals.clear();
+            for (const auto& lit : e.literals)
+                if (lit.kind != TokenKind::Null) rest.literals.push_back(lit);
+            if (rest.literals.empty()) return {};
+            return evalLeaf(rest);
+        }
         const ColType type = table_.columnFile(e.column.index).colType();
         std::vector<uint32_t> ids;
         if (type == ColType::UINT32) ids = evalU32(e);
@@ -248,9 +314,10 @@ private:
         if (e.kind == WhereExpr::Kind::Compare && e.op == WhereExpr::Op::Ne) {
             WhereExpr eq = e;
             eq.op = WhereExpr::Op::Eq;
-            const auto hits = evalU32(eq);
-            note(desc + ": complement of equality scan");
-            return difference(allLive(), hits);
+            auto hits = evalU32(eq);
+            ensureSorted(hits);
+            note(desc + ": complement of equality scan, minus NULL rows");
+            return difference(difference(allLive(), hits), nullRows(e.column.index));
         }
         if (e.kind == WhereExpr::Kind::In) {
             std::unordered_set<uint32_t> wanted;
@@ -303,7 +370,7 @@ private:
             auto hits = table_.scanEqualsString(e.column.index, e.literals[0].text);
             if (e.op == WhereExpr::Op::Eq) return hits;
             ensureSorted(hits);
-            return difference(allLive(), hits);
+            return difference(difference(allLive(), hits), nullRows(e.column.index));
         }
 
         note(desc + ": CPU string scan");
@@ -386,6 +453,7 @@ private:
     std::vector<std::string>* trace_;
     std::vector<uint32_t> allLive_;
     bool haveAllLive_ = false;
+    std::unordered_map<uint16_t, std::vector<uint32_t>> nullRows_;
 };
 
 }  // namespace
@@ -399,6 +467,7 @@ std::vector<uint32_t> allLiveRowIDs(Table& table) {
 
 ColValue coerceLiteral(const Token& token, ColType type, size_t colIdx) {
     const std::string where = " for column c" + std::to_string(colIdx);
+    if (token.kind == TokenKind::Null) return ColValue::Null(type);
     if (type == ColType::STRING) {
         if (token.kind != TokenKind::String && token.kind != TokenKind::Untyped)
             throw std::invalid_argument("expected string literal" + where);
@@ -463,6 +532,7 @@ void validateWhere(const std::vector<ColType>& types, const WhereExpr& expr) {
     if (expr.column.index >= types.size())
         throw std::invalid_argument("column " + expr.column.text + " out of bounds");
     const bool stringCol = types[expr.column.index] == ColType::STRING;
+    if (expr.kind == WhereExpr::Kind::IsNull) return;
     if (expr.kind == WhereExpr::Kind::ColumnCompare) {
         if (expr.rhs.index >= types.size())
             throw std::invalid_argument("column " + expr.rhs.text + " out of bounds");
@@ -473,6 +543,7 @@ void validateWhere(const std::vector<ColType>& types, const WhereExpr& expr) {
         return;
     }
     for (const auto& lit : expr.literals) {
+        if (lit.kind == TokenKind::Null) continue;  // compares as UNKNOWN with any type
         if (lit.kind == TokenKind::Untyped) {  // bound parameter: takes the column's type
             if (!stringCol) (void)parseNumeric(lit);
             continue;
@@ -485,40 +556,66 @@ void validateWhere(const std::vector<ColType>& types, const WhereExpr& expr) {
     }
 }
 
-bool rowMatches(const WhereExpr& e, const std::vector<ColValue>& row) {
+std::optional<bool> rowEval(const WhereExpr& e, const std::vector<ColValue>& row) {
     switch (e.kind) {
-        case WhereExpr::Kind::And:
-            for (const auto& c : e.children)
-                if (!rowMatches(*c, row)) return false;
+        case WhereExpr::Kind::And: {
+            bool unknown = false;
+            for (const auto& c : e.children) {
+                const auto r = rowEval(*c, row);
+                if (r && !*r) return false;
+                if (!r) unknown = true;
+            }
+            if (unknown) return std::nullopt;
             return true;
-        case WhereExpr::Kind::Or:
-            for (const auto& c : e.children)
-                if (rowMatches(*c, row)) return true;
+        }
+        case WhereExpr::Kind::Or: {
+            bool unknown = false;
+            for (const auto& c : e.children) {
+                const auto r = rowEval(*c, row);
+                if (r && *r) return true;
+                if (!r) unknown = true;
+            }
+            if (unknown) return std::nullopt;
             return false;
-        case WhereExpr::Kind::Not:
-            return !rowMatches(*e.children.front(), row);
+        }
+        case WhereExpr::Kind::Not: {
+            const auto r = rowEval(*e.children.front(), row);
+            if (!r) return std::nullopt;
+            return !*r;
+        }
         default:
             break;
     }
     const ColValue& v = row.at(e.column.index);
-    if (e.kind == WhereExpr::Kind::ColumnCompare) return applyOp(e.op, compareValues(v, row.at(e.rhs.index)));
+    if (e.kind == WhereExpr::Kind::IsNull) return v.null != e.negated;
+    if (v.null) return std::nullopt;
+    if (e.kind == WhereExpr::Kind::ColumnCompare) {
+        const ColValue& w = row.at(e.rhs.index);
+        if (w.null) return std::nullopt;
+        return applyOp(e.op, compareValues(v, w));
+    }
+    if (e.kind == WhereExpr::Kind::In) {
+        bool sawNull = false;
+        for (const auto& lit : e.literals) {
+            if (lit.kind == TokenKind::Null) {
+                sawNull = true;
+                continue;
+            }
+            const int c = v.type == ColType::STRING ? (v.str == lit.text ? 0 : 1) : compareNumeric(v, parseNumeric(lit));
+            if (c == 0) return true;
+        }
+        if (sawNull) return std::nullopt;
+        return false;
+    }
+    for (const auto& lit : e.literals)
+        if (lit.kind == TokenKind::Null) return std::nullopt;
     if (v.type == ColType::STRING) {
         auto cmp = [&](const Token& lit) {
             const int c = v.str.compare(lit.text);
             return c < 0 ? -1 : (c > 0 ? 1 : 0);
         };
-        if (e.kind == WhereExpr::Kind::In) {
-            for (const auto& lit : e.literals)
-                if (cmp(lit) == 0) return true;
-            return false;
-        }
         if (e.kind == WhereExpr::Kind::Between) return cmp(e.literals[0]) >= 0 && cmp(e.literals[1]) <= 0;
         return applyOp(e.op, cmp(e.literals[0]));
-    }
-    if (e.kind == WhereExpr::Kind::In) {
-        for (const auto& lit : e.literals)
-            if (compareNumeric(v, parseNumeric(lit)) == 0) return true;
-        return false;
     }
     if (e.kind == WhereExpr::Kind::Between) {
         const int a = compareNumeric(v, parseNumeric(e.literals[0]));
@@ -526,6 +623,11 @@ bool rowMatches(const WhereExpr& e, const std::vector<ColValue>& row) {
         return a != 2 && b != 2 && a >= 0 && b <= 0;
     }
     return applyOp(e.op, compareNumeric(v, parseNumeric(e.literals[0])));
+}
+
+bool rowMatches(const WhereExpr& e, const std::vector<ColValue>& row) {
+    const auto r = rowEval(e, row);
+    return r && *r;
 }
 
 std::vector<uint32_t> evaluateWhere(Table& table, const WhereExpr& expr, std::vector<std::string>* trace) {
@@ -539,6 +641,8 @@ std::string whereToString(const WhereExpr& e) {
             return e.column.text + " " + opText(e.op) + " " + literalText(e.literals[0]);
         case WhereExpr::Kind::ColumnCompare:
             return e.column.text + " " + opText(e.op) + " " + e.rhs.text;
+        case WhereExpr::Kind::IsNull:
+            return e.column.text + (e.negated ? " IS NOT NULL" : " IS NULL");
         case WhereExpr::Kind::Between:
             return e.column.text + " BETWEEN " + literalText(e.literals[0]) + " AND " + literalText(e.literals[1]);
         case WhereExpr::Kind::In: {

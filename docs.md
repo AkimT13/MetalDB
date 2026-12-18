@@ -138,21 +138,30 @@ Supported query shape:
   - `cN [NOT] BETWEEN a AND b`, `cN [NOT] IN (v1, v2, ...)`
   - column-to-column comparisons `cA <op> cB` (both numeric, or both STRING; integers
     compare exactly across UINT32 / INT64), evaluated as a CPU scan
+  - `cN IS NULL`, `cN IS NOT NULL`
+  - SQL three-valued logic: a comparison involving NULL (a NULL cell, or the `NULL`
+    literal) is UNKNOWN, `WHERE` keeps only TRUE rows, and `NOT` of UNKNOWN stays
+    UNKNOWN, so `c1 != 5` and `NOT (c1 = 5)` both skip rows where `c1` is NULL, and
+    `c1 NOT IN (1, NULL)` matches nothing (as in PostgreSQL)
   - `AND`, `OR`, `NOT`, and parentheses with standard precedence (NOT > AND > OR)
   - UINT32 `=` / range leaves use the zone-map-pruned hybrid GPU/CPU scans; other
     leaves are CPU scans combined with sorted row-ID set algebra
   - `-- comments` are ignored
 - optional scalar aggregates `COUNT(*)`, `COUNT(cN)`, `SUM(cN)`, `MIN(cN)`, `MAX(cN)`,
-  `AVG(cN)` — several per query; `MIN` / `MAX` also work on STRING columns
+  `AVG(cN)` — several per query; `MIN` / `MAX` also work on STRING columns. Aggregates
+  ignore NULLs (`COUNT(cN)` counts non-NULL cells, `COUNT(*)` counts rows), and `SUM` /
+  `MIN` / `MAX` / `AVG` over no non-NULL values return NULL
 - optional `GROUP BY cA [, cB ...]` over keys of any type (including STRING), with any
-  number of aggregates, combinable with `WHERE`; groups are returned sorted by key.
+  number of aggregates, combinable with `WHERE`; groups are returned sorted by key, and
+  NULL keys form a single group that sorts last.
   A single UINT32 key with only `COUNT` / `SUM` / `AVG` over UINT32 columns and no
   `WHERE` takes the GPU group-by path; everything else is CPU hash aggregation.
 - `SELECT DISTINCT cA [, cB ...]` (and `SELECT DISTINCT *`)
 - integer `SUM` is exact (128-bit accumulator); `DOUBLE` / `FLOAT` values print as the
   shortest decimal that round-trips exactly (like PostgreSQL 12+: `19.99`, `0.30000000000000004`)
-- optional `ORDER BY key [ASC|DESC] [, ...]` where `key` is a selected column, a selected
-  aggregate (`count(*)`, `sum(c1)`, ...) or a 1-based output position
+- optional `ORDER BY key [ASC|DESC] [NULLS FIRST|LAST] [, ...]` where `key` is a selected
+  column, a selected aggregate (`count(*)`, `sum(c1)`, ...) or a 1-based output position;
+  NULLs sort last for `ASC` and first for `DESC` by default, as in PostgreSQL
 - optional `LIMIT n [OFFSET m]`
 - an optional alias after the table (`FROM '/tmp/demo' [AS] d`), and qualified columns
   (`d.c0`, or `name.c0` without an alias)
@@ -183,8 +192,10 @@ Joins:
 Write / catalog statements:
 - `CREATE TABLE '/tmp/demo' (UINT32, STRING)` or `(c0 UINT32, c1 STRING)`;
   types are `UINT32`, `INT64`, `FLOAT`, `DOUBLE`, `STRING`
-- `INSERT INTO '/tmp/demo' VALUES (1, 'a'), (2, 'b')` — literals are coerced to each
-  column's type and the whole statement is validated before any row is written
+- `INSERT INTO '/tmp/demo' VALUES (1, 'a'), (2, NULL)` — literals are coerced to each
+  column's type and the whole statement is validated before any row is written; `NULL`
+  is accepted for any column (also in `UPDATE ... SET cN = NULL`). A NULL cell takes no
+  storage: the row index records a reserved slot ID instead of a value.
 - `DELETE FROM '/tmp/demo' [WHERE ...]` — same `WHERE` grammar as `SELECT`
 - `UPDATE '/tmp/demo' SET c1 = 5, c2 = 'x' [WHERE ...]` — copy-on-write: matching
   rows are deleted and re-inserted with new values in one WAL transaction, so

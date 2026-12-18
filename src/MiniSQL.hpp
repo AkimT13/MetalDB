@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <unordered_set>
@@ -18,8 +19,23 @@ struct MiniSQLResult {
     // SUM over floats / AVG → DOUBLE, MIN / MAX → the input column's type.
     std::vector<ColType> types;
     std::vector<std::vector<std::string>> rows;
+    // NULL cells: nulls[r][c] is true when cell (r, c) is SQL NULL (its text in
+    // `rows` is ""). Empty when the result has no NULLs; rows past nulls.size(),
+    // and entries shorter than the row, have none.
+    std::vector<std::vector<bool>> nulls;
     // Warnings for the client (e.g. "there is no transaction in progress").
     std::vector<std::string> notices;
+
+    bool isNull(size_t r, size_t c) const { return r < nulls.size() && c < nulls[r].size() && nulls[r][c]; }
+    // Appends a row; rowNulls marks its NULL cells (may be empty).
+    void addRow(std::vector<std::string> row, std::vector<bool> rowNulls = {}) {
+        const bool any = std::find(rowNulls.begin(), rowNulls.end(), true) != rowNulls.end();
+        if (any || !nulls.empty()) {
+            nulls.resize(rows.size());
+            nulls.push_back(any ? std::move(rowNulls) : std::vector<bool>{});
+        }
+        rows.push_back(std::move(row));
+    }
 };
 
 // Parses and executes one mini-SQL statement in autocommit mode. Throws

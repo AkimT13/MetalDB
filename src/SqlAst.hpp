@@ -19,6 +19,7 @@ enum class TokenKind {
     Param,        // $1, $2, ... (replaced by Untyped when parameters are bound)
     Untyped,      // bound parameter value: acts as a number or a string depending on
                   // the column it is compared with / assigned to (Postgres "unknown")
+    Null,         // the NULL literal (also a NULL bound parameter)
     Dot,
     Comma,
     Star,
@@ -70,6 +71,7 @@ struct WhereExpr {
     enum class Kind {
         Compare,  // column <op> literal
         ColumnCompare,  // column <op> column (rhs)
+        IsNull,   // column IS NULL (negated: IS NOT NULL)
         Between,  // column BETWEEN lo AND hi   (literals[0], literals[1])
         In,       // column IN (literals...)
         And,
@@ -82,6 +84,7 @@ struct WhereExpr {
     Op op = Op::Eq;
     ColumnRef column;
     ColumnRef rhs;                 // ColumnCompare only
+    bool negated = false;          // IsNull only: IS NOT NULL
     std::vector<Token> literals;
     std::vector<std::shared_ptr<WhereExpr>> children;
 };
@@ -90,6 +93,7 @@ struct OrderKey {
     std::string header;   // output column header to sort on (e.g. "c1", "count(*)")
     size_t position = 0;  // 1-based output position when ordered by number; 0 otherwise
     bool descending = false;
+    int nulls = 0;        // 0: default (last for ASC, first for DESC); 1: NULLS FIRST; 2: NULLS LAST
     SelectItem item;      // the expression ordered by (when position == 0)
 };
 
